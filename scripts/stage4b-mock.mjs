@@ -32,8 +32,9 @@ import { dirname } from "node:path";
 const port = Number.parseInt(process.argv[2] ?? "", 10);
 const sendsLogFile = process.argv[3];
 const modelRequestsLogFile = process.argv[4];
+const messageOpsLogFile = process.argv[5];
 if (!Number.isFinite(port) || !sendsLogFile) {
-  console.error("usage: node scripts/stage4b-mock.mjs <port> <sendsLogFile> [modelRequestsLogFile]");
+  console.error("usage: node scripts/stage4b-mock.mjs <port> <sendsLogFile> [modelRequestsLogFile] [messageOpsLogFile]");
   process.exit(2);
 }
 mkdirSync(dirname(sendsLogFile), { recursive: true });
@@ -42,9 +43,18 @@ if (modelRequestsLogFile) {
   mkdirSync(dirname(modelRequestsLogFile), { recursive: true });
   writeFileSync(modelRequestsLogFile, "");
 }
+if (messageOpsLogFile) {
+  mkdirSync(dirname(messageOpsLogFile), { recursive: true });
+  writeFileSync(messageOpsLogFile, "");
+}
 
 let messageCounter = 0;
 const probeAttempts = new Map();
+let release351;
+let held351 = false;
+const recordOperation = (operation) => {
+  if (messageOpsLogFile) appendFileSync(messageOpsLogFile, JSON.stringify(operation) + "\n");
+};
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
@@ -55,16 +65,57 @@ const server = createServer(async (req, res) => {
   const log = (line) => console.log(`[mock] ${line}`);
 
   try {
+    if (req.method === "POST" && path === "/__stage4b/release-351") {
+      if (!release351) {
+        res.writeHead(409);
+        res.end();
+        return;
+      }
+      const release = release351;
+      release351 = undefined;
+      recordOperation({ operation: "model-release" });
+      release(true);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const messageMatch = /^\/api\/v2\/chats\/([^/]+)\/messages\/([^/]+)$/.exec(path);
+    if (messageMatch && (req.method === "PUT" || req.method === "DELETE")) {
+      const chatId = decodeURIComponent(messageMatch[1]);
+      const messageId = decodeURIComponent(messageMatch[2]);
+      if (chatId === "CT_351_dm") {
+        if (req.method === "DELETE") {
+          recordOperation({ operation: "delete", chatId, messageId, status: 400 });
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ code: "message_delete_failed" }));
+        } else {
+          let editBody = {};
+          try { editBody = JSON.parse(rawBody || "{}"); } catch { editBody = {}; }
+          const editText = typeof editBody.text === "string" ? editBody.text : "";
+          recordOperation({ operation: "edit", chatId, messageId, text: editText, status: 200 });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        }
+        return;
+      }
+    }
+
     // --- Zoho OAuth token endpoint (accounts.zoho.eu) ---------------------
     if (req.method === "POST" && path === "/oauth/v2/token") {
       // Never log the query string: OAuth credentials are form/query values.
       log("oauth token grant");
+      const body = rawBody || "";
+      const grant = /grant_type=refresh_token/.test(body)
+        || url.searchParams.get("grant_type") === "refresh_token"
+        ? "refresh_token"
+        : "client_credentials";
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         access_token: "stub-access-token",
         token_type: "Bearer",
         expires_in: 3600,
-        scope: "ZohoCliq.Webhooks.CREATE",
+        scope: grant === "refresh_token" ? "ZohoCliq.Messages.UPDATE" : "ZohoCliq.Webhooks.CREATE",
       }));
       return;
     }
@@ -93,7 +144,7 @@ const server = createServer(async (req, res) => {
       const text = typeof payload.text === "string" ? payload.text : "";
       messageCounter += 1;
       const messageId = `stub-msg-${messageCounter}`;
-      const chatId = "CT_stub_dm";
+      const chatId = to === "user-351" ? "CT_351_dm" : "CT_stub_dm";
       const record = { botId, to, channel, text, messageId, chatId, ts: Date.now() };
       try {
         appendFileSync(sendsLogFile, JSON.stringify(record) + "\n");
@@ -101,6 +152,7 @@ const server = createServer(async (req, res) => {
         log(`WARN: failed to append sends log: ${err}`);
       }
       log(`send botId=${botId} target=${channel || to} textLen=${text.length} -> messageId=${messageId}`);
+      recordOperation({ operation: "send", to, channel, text, messageId, chatId });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         message_details: {
@@ -137,6 +189,19 @@ const server = createServer(async (req, res) => {
         .reverse()
         .find((m) => m && m.role === "user" && !isInternalContext(textOf(m)));
       const userText = textOf(lastUser);
+      const latchMarker = /\bstage4b-351-([abc])-\d+\b/.exec(userText);
+      if (latchMarker) {
+        recordOperation({ operation: "model-request", marker: latchMarker[0] });
+        if (latchMarker[1] === "a" && !held351) {
+          held351 = true;
+          const latch = new Promise((resolve) => {
+            release351 = resolve;
+            setTimeout(() => resolve(false), 45000).unref();
+          });
+          recordOperation({ operation: "model-held", marker: latchMarker[0] });
+          await latch;
+        }
+      }
       const contextProbe = /\bstage4b-347-(dm|group)-\d+\b/.exec(userText);
       if (contextProbe) {
         const probeKey = contextProbe[0];

@@ -1406,6 +1406,59 @@ export function isCliqSessionConflictError(err: unknown): boolean {
   return /reply session initialization conflicted/i.test(msg);
 }
 
+export function cliqThinkingAbortSignal(
+  accountSignal: AbortSignal | undefined,
+  claimSignal: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (accountSignal && claimSignal) return AbortSignal.any([accountSignal, claimSignal]);
+  return accountSignal ?? claimSignal;
+}
+
+export interface CliqQueuedFollowupBatch {
+  originatingChannel?: string;
+  payloads?: {
+    text?: string;
+    mediaUrl?: string;
+    mediaUrls?: string[];
+    channelData?: unknown;
+  }[];
+  completion?: { kind?: string };
+}
+
+export async function deliverCliqQueuedFollowupBatch(
+  batch: CliqQueuedFollowupBatch,
+  deliver: (
+    payload: {
+      text?: string;
+      mediaUrl?: string;
+      mediaUrls?: string[];
+      channelData?: unknown;
+    },
+    info: { kind: string; final: boolean },
+  ) => Promise<void>,
+): Promise<void> {
+  if (
+    batch?.originatingChannel !== undefined &&
+    batch.originatingChannel !== "cliq"
+  ) return;
+  const payloads = Array.isArray(batch?.payloads) ? batch.payloads : [];
+  const progress = batch?.completion?.kind === "progress";
+  for (const payload of payloads) {
+    const text = typeof payload?.text === "string" ? payload.text.trim() : "";
+    const hasMedia = Boolean(payload?.mediaUrl || payload?.mediaUrls?.length);
+    if (!text && !hasMedia && !payload?.channelData) continue;
+    await deliver(
+      {
+        text: payload?.text,
+        mediaUrl: payload?.mediaUrl,
+        mediaUrls: payload?.mediaUrls,
+        channelData: payload?.channelData,
+      },
+      progress ? { kind: "block", final: false } : { kind: "final", final: true },
+    );
+  }
+}
+
 /**
  * Dispatch a parsed inbound Cliq message into the OpenClaw inbound pipeline
  * via `runtime.channel.inbound.run`. Builds the normalized turn context from
@@ -1425,6 +1478,7 @@ export async function dispatchCliqInbound(params: {
    * this function returns). Absent on the pre-queue fallback paths.
    */
   turnAdoptionLifecycle?: CliqTurnAdoptionLifecycle;
+  accountAbortSignal?: AbortSignal;
   /**
    * Optional client override (tests). Production callers resolve the client
    * through {@link resolveCliqClient} from the shared registry so the OAuth
@@ -1442,7 +1496,7 @@ export async function dispatchCliqInbound(params: {
      | "downloadAttachment"
     > & Partial<Pick<CliqClient, "downloadAttachmentUrl" | "deletePlaceholderCleanup">>;
 }): Promise<void> {
-  const { runtime, cfg, account, parsed, onError, turnAdoptionLifecycle } = params;
+  const { runtime, cfg, account, parsed, onError, turnAdoptionLifecycle, accountAbortSignal } = params;
   const peerKind = parsed.isGroup ? "group" : "dm";
   const peerId = parsed.isGroup
     ? (parsed.channelUniqueName ?? parsed.chatId)
@@ -1900,6 +1954,10 @@ export async function dispatchCliqInbound(params: {
   // breaks or delays the agent turn. DMs and channel posts both support
   // this; the group case carries no chatId in the send response, so
   // `createLiveEditDeliver` resolves it lazily on the first edit.
+  const turnAbortSignal = cliqThinkingAbortSignal(
+    accountAbortSignal,
+    turnAdoptionLifecycle?.abortSignal,
+  );
   let initialDraft: { messageId: string; chatId?: string; text?: string } | undefined;
   let uneditableGroupPlaceholderSent = false;
   // Animated "thinking" placeholder (issue #86): held so the reply deliver
@@ -2037,6 +2095,7 @@ export async function dispatchCliqInbound(params: {
             mode: account.thinking.animate,
             frames: account.thinking.animateFrames,
             intervalMs: account.thinking.animateIntervalMs,
+            signal: turnAbortSignal,
             onError: (err, info) => onError?.(err, info),
           });
         }
@@ -2069,6 +2128,7 @@ export async function dispatchCliqInbound(params: {
       account.streaming.mode !== "progress" || account.thinking?.mode !== "card",
     minEditIntervalMs:
       account.streamingMinEditIntervalMs ?? DEFAULT_CLIQ_STREAMING_MIN_EDIT_INTERVAL_MS,
+    signal: turnAbortSignal,
     logger: getCliqDefaultLogger(),
   });
   const handleOnError =
@@ -2156,6 +2216,35 @@ export async function dispatchCliqInbound(params: {
     },
   });
   const progressReplyOptions = progressController.buildReplyOptions();
+  const onTurnAbort = (): void => {
+    progressController.cancel();
+  };
+  if (turnAbortSignal?.aborted) {
+    progressController.cancel();
+  } else {
+    turnAbortSignal?.addEventListener("abort", onTurnAbort, { once: true });
+  }
+
+  const deliverQueuedFollowup = createLiveEditDeliver({
+    client,
+    to: deliverTo,
+    isDm: !parsed.isGroup,
+    inboundGroupChatId,
+    enabled: false,
+    signal: turnAbortSignal,
+    logger: getCliqDefaultLogger(),
+  });
+  const onQueuedFollowupReplyBatch = async (
+    batch: CliqQueuedFollowupBatch,
+  ): Promise<void> => {
+    try {
+      await deliverCliqQueuedFollowupBatch(batch, deliverQueuedFollowup);
+    } catch (err) {
+      handleOnError(err, { kind: "queued-followup-reply" });
+      if (batch?.completion?.kind === "progress") return;
+      throw err;
+    }
+  };
 
   // When a thinking placeholder was posted, clean it up if the agent turn
   // ended WITHOUT touching it (the dispatcher flushed no blocks — e.g. the
@@ -2281,6 +2370,7 @@ export async function dispatchCliqInbound(params: {
             disableBlockStreaming:
               account.streaming.mode === "progress" || !account.blockStreaming,
             ...progressReplyOptions,
+            onQueuedFollowupReplyBatch,
             // Durable-ingress adoption (issue #261): the Core monitor's
             // claim completes on durable turn adoption, not when dispatch
             // returns. Absent on the pre-queue fallback path.
@@ -2358,6 +2448,7 @@ export async function dispatchCliqInbound(params: {
     }
     throw err;
   } finally {
+    turnAbortSignal?.removeEventListener("abort", onTurnAbort);
     progressController.cancel();
     contentTurn?.finish();
     unobserveOutboundSends();

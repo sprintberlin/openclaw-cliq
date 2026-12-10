@@ -57,12 +57,19 @@ const CLIQ_INGRESS_PAYLOAD_VERSION = 1;
  * kill-restart proof needs. There is no endpoint and no behaviour change
  * without the variable.
  */
-async function holdDispatchForSmoke(messageId: string): Promise<void> {
+async function holdDispatchForSmoke(
+  messageId: string,
+  signal?: AbortSignal,
+): Promise<void> {
   const holdFile = process.env.OPENCLAW_CLIQ_TEST_HOLD_DISPATCH_FILE?.trim();
   if (!holdFile) return;
   writeFileSync(`${holdFile}.holding`, `${process.pid} ${messageId}\n`);
   while (!existsSync(holdFile)) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    if (signal?.aborted) throw new Error("cliq ingress dispatch hold aborted");
+    await new Promise((resolveWait) => {
+      const timer = setTimeout(resolveWait, 50);
+      timer.unref?.();
+    });
   }
 }
 
@@ -211,6 +218,29 @@ function isInputIdempotencyConflict(error: Error): boolean {
   return error.message.trim().toLowerCase() === INPUT_IDEMPOTENCY_CONFLICT;
 }
 
+const CONSUMER_CLOSED_PATTERN = /\bconsumer is closed\b/i;
+
+/**
+ * True when an error (or any error in its `cause` chain) reports OpenClaw's
+ * closed plugin consumer (`Plugin cliq consumer is closed`, issue #351).
+ */
+export function isCliqConsumerClosedError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current = error;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const message =
+      current instanceof Error
+        ? current.message
+        : typeof current === "string"
+          ? current
+          : "";
+    if (message && CONSUMER_CLOSED_PATTERN.test(message)) return true;
+    current = current instanceof Error ? current.cause : null;
+  }
+  return false;
+}
+
 /**
  * Non-retryable claim error factory used by the codec. Core's drain only
  * dead-letters these when the monitor passes
@@ -337,6 +367,7 @@ export type CliqDeliverOutcome =
 export type CliqIngressDeliverFn = (
   raw: CliqIngressRawEvent,
   turnAdoptionLifecycle: CliqTurnAdoptionLifecycle,
+  accountAbortSignal?: AbortSignal,
 ) => Promise<CliqDeliverOutcome>;
 
 /**
@@ -408,6 +439,8 @@ export function createCliqIngressRuntimeSurface(
 export type CliqIngressStartResult =
   | "started"
   | "already-running"
+  | "superseded"
+  | "blocked"
   | "unavailable";
 
 interface CliqIngressStartOptions {
@@ -415,6 +448,46 @@ interface CliqIngressStartOptions {
   deliver?: CliqIngressDeliverFn;
   abortSignal?: AbortSignal;
 }
+
+interface CliqIngressStopOptions {
+  abortSignal?: AbortSignal;
+}
+
+type CliqIngressPhase =
+  | "starting"
+  | "active"
+  | "unavailable"
+  | "stopping"
+  | "stopped"
+  | "blocked";
+
+interface CliqIngressAccountGeneration {
+  lifecycleSignal: AbortSignal | undefined;
+  controller: AbortController;
+  phase: CliqIngressPhase;
+  detach: () => void;
+  closedConsumerFailures: number;
+  startTask?: Promise<CliqIngressStartResult>;
+  pendingOptions?: CliqIngressStartOptions;
+  resume?: {
+    promise: Promise<CliqIngressStartResult>;
+    resolve: (result: Promise<CliqIngressStartResult>) => void;
+  };
+}
+
+interface CliqIngressStopState {
+  controller: AbortController;
+  done: Promise<boolean>;
+  attempts: number;
+}
+
+interface CliqIngressMonitorSlot {
+  owner: CliqIngressAccountGeneration;
+  monitor: CliqIngressMonitor;
+  stop?: CliqIngressStopState;
+}
+
+type CliqIngressStopOutcome = "stopped" | "rejected" | "pending" | "cancelled";
 
 /**
  * Account-keyed monitor registry shared by the gateway lifecycle and the
@@ -427,19 +500,52 @@ interface CliqIngressStartOptions {
  *   running gets `not_ready` and is answered `503`.
  * - A runtime without the durable queue surface gets `unavailable` and the
  *   route keeps the pre-queue behaviour (one diagnostic, no crash loop).
+ * - A monitor stays registered until its `stop()` has resolved or it is
+ *   proven stopped and idle; a replacement is never created before that.
  */
 export class CliqIngressMonitorRegistry {
-  private readonly monitors = new Map<string, CliqIngressMonitor>();
-  private readonly delivers = new Map<string, CliqIngressDeliverFn>();
-  /** Accounts whose queue opener exists but failed to open (e.g. a runtime that still gates the queue to trusted installs). */
-  private readonly unavailableAccounts = new Set<string>();
+  private readonly monitors = new Map<string, CliqIngressMonitorSlot>();
+  private readonly generations = new Map<string, CliqIngressAccountGeneration>();
+  private readonly transitions = new Map<string, Promise<void>>();
   private loggedFallback = false;
   /** Bounded wait for a still-starting monitor before answering not_ready. */
   private readyWaitMs = 5000;
+  private stopWaitMs = 3000;
+  private stopRetryBaseMs = 200;
+  private stopRetryMaxMs = 5000;
+  /**
+   * Exponential backoff + circuit breaker for repeated `consumer is closed`
+   * failures on ingress drain (issue #351). Strictly slower than a tight
+   * 500 ms loop and aborts a wedged generation after a bounded number of
+   * consecutive closed-consumer failures while leaving queued rows intact
+   * for the next healthy generation.
+   */
+  private consumerClosedBackoffBaseMs = 1_000;
+  private consumerClosedBackoffMaxMs = 30_000;
+  private consumerClosedMaxAttempts = 5;
 
   /** Override the readiness wait (tests; 0 disables waiting). */
   setReadyWaitMs(ms: number): void {
     this.readyWaitMs = Math.max(0, ms);
+  }
+
+  setStopWaitMs(ms: number): void {
+    this.stopWaitMs = Math.max(1, ms);
+  }
+
+  setStopRetryScheduleForTest(baseMs: number, maxMs: number): void {
+    this.stopRetryBaseMs = Math.max(1, baseMs);
+    this.stopRetryMaxMs = Math.max(this.stopRetryBaseMs, maxMs);
+  }
+
+  setConsumerClosedBackoffForTest(
+    baseMs: number,
+    maxMs: number,
+    maxAttempts: number,
+  ): void {
+    this.consumerClosedBackoffBaseMs = Math.max(1, baseMs);
+    this.consumerClosedBackoffMaxMs = Math.max(this.consumerClosedBackoffBaseMs, maxMs);
+    this.consumerClosedMaxAttempts = Math.max(1, maxAttempts);
   }
 
   constructor(private readonly surface: CliqIngressRuntimeSurface | null) {}
@@ -451,38 +557,460 @@ export class CliqIngressMonitorRegistry {
 
   /** True when an account's monitor is created and running. */
   isReady(accountId: string): boolean {
-    const monitor = this.monitors.get(accountId);
-    return Boolean(monitor && !monitor.isStopped());
+    return this.readyMonitor(accountId) !== undefined;
+  }
+
+  canReportReady(accountId: string, abortSignal: AbortSignal | undefined): boolean {
+    const generation = this.generations.get(accountId);
+    if (
+      !generation ||
+      generation.lifecycleSignal !== abortSignal ||
+      generation.controller.signal.aborted
+    ) return false;
+    return generation.phase === "unavailable" || this.isReady(accountId);
+  }
+
+  isAccountStopping(accountId: string): boolean {
+    const generation = this.generations.get(accountId);
+    const slot = this.monitors.get(accountId);
+    return this.isShuttingDown(generation) || Boolean(slot && slot.owner !== generation);
+  }
+
+  hasRegisteredMonitor(accountId: string): boolean {
+    return this.monitors.has(accountId);
+  }
+
+  stopAttemptsForTest(accountId: string): number {
+    return this.monitors.get(accountId)?.stop?.attempts ?? 0;
+  }
+
+  closedConsumerFailuresForTest(accountId: string): number {
+    return this.generations.get(accountId)?.closedConsumerFailures ?? 0;
+  }
+
+  getAccountAbortSignal(accountId: string): AbortSignal | undefined {
+    return this.generations.get(accountId)?.controller.signal;
+  }
+
+  private readyMonitor(accountId: string): CliqIngressMonitor | undefined {
+    const generation = this.generations.get(accountId);
+    const slot = this.monitors.get(accountId);
+    if (
+      !generation ||
+      generation.phase !== "active" ||
+      generation.controller.signal.aborted ||
+      !slot ||
+      slot.owner !== generation ||
+      slot.stop !== undefined ||
+      !slot.monitor.isRunning() ||
+      slot.monitor.isStopped()
+    ) {
+      return undefined;
+    }
+    return slot.monitor;
+  }
+
+  private isShuttingDown(
+    generation: CliqIngressAccountGeneration | undefined,
+  ): boolean {
+    return Boolean(
+      generation &&
+        (generation.controller.signal.aborted ||
+          generation.phase === "stopping" ||
+          generation.phase === "stopped" ||
+          generation.phase === "blocked"),
+    );
+  }
+
+  private retireGeneration(generation: CliqIngressAccountGeneration): void {
+    generation.pendingOptions = undefined;
+    generation.detach();
+    generation.controller.abort();
+  }
+
+  private installGeneration(
+    accountId: string,
+    abortSignal: AbortSignal | undefined,
+  ): CliqIngressAccountGeneration {
+    const previous = this.generations.get(accountId);
+    const generation: CliqIngressAccountGeneration = {
+      lifecycleSignal: abortSignal,
+      controller: new AbortController(),
+      phase: "starting",
+      detach: () => {},
+      closedConsumerFailures: 0,
+    };
+    this.generations.set(accountId, generation);
+    if (previous) this.retireGeneration(previous);
+    if (abortSignal) {
+      const onAbort = () => {
+        generation.pendingOptions = undefined;
+        if (generation.phase !== "stopped") generation.phase = "stopping";
+        generation.controller.abort();
+      };
+      abortSignal.addEventListener("abort", onAbort, { once: true });
+      generation.detach = () => abortSignal.removeEventListener("abort", onAbort);
+      if (abortSignal.aborted) onAbort();
+    }
+    return generation;
+  }
+
+  private runExclusive<T>(accountId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.transitions.get(accountId) ?? Promise.resolve();
+    const run = previous.then(task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.transitions.set(accountId, settled);
+    void settled.then(() => {
+      if (this.transitions.get(accountId) === settled) {
+        this.transitions.delete(accountId);
+      }
+    });
+    return run;
+  }
+
+  private async within<T>(
+    task: Promise<T>,
+    ms: number,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        task.then(
+          (value) => ({ ok: true as const, value }),
+          () => ({ ok: false as const }),
+        ),
+        new Promise<{ ok: false }>((resolve) => {
+          timer = setTimeout(() => resolve({ ok: false }), Math.max(1, ms));
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private watchAbort(signal: AbortSignal): {
+    settled: Promise<void>;
+    dispose: () => void;
+  } {
+    if (signal.aborted) {
+      return { settled: Promise.resolve(), dispose: () => {} };
+    }
+    let onAbort: () => void = () => {};
+    const settled = new Promise<void>((resolve) => {
+      onAbort = () => resolve();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    return {
+      settled,
+      dispose: () => signal.removeEventListener("abort", onAbort),
+    };
+  }
+
+  private armResume(generation: CliqIngressAccountGeneration): void {
+    if (generation.resume) return;
+    let resolve: (result: Promise<CliqIngressStartResult>) => void = () => {};
+    const promise = new Promise<CliqIngressStartResult>((res) => {
+      resolve = res;
+    });
+    promise.catch(() => {});
+    generation.resume = { promise, resolve };
+  }
+
+  private stopRetryDelayMs(attempt: number): number {
+    const exponent = Math.min(10, Math.max(0, attempt - 1));
+    const base = this.stopRetryBaseMs * 2 ** exponent;
+    const jitter = Math.floor(Math.random() * Math.min(25, this.stopRetryBaseMs));
+    return Math.min(this.stopRetryMaxMs, base + jitter);
+  }
+
+  private consumerClosedDelayMs(attempt: number): number {
+    const exponent = Math.min(10, Math.max(0, attempt - 1));
+    return Math.min(
+      this.consumerClosedBackoffMaxMs,
+      this.consumerClosedBackoffBaseMs * 2 ** exponent,
+    );
+  }
+
+  private async provenStoppedAndIdle(slot: CliqIngressMonitorSlot): Promise<boolean> {
+    try {
+      if (slot.monitor.isRunning() || !slot.monitor.isStopped()) return false;
+      const idle = await this.within(
+        Promise.resolve().then(() => slot.monitor.waitForIdle()),
+        this.stopWaitMs,
+      );
+      if (!idle.ok) return false;
+      return !slot.monitor.isRunning() && slot.monitor.isStopped();
+    } catch {
+      return false;
+    }
+  }
+
+  private async awaitStopCall(
+    call: Promise<boolean>,
+    signal: AbortSignal,
+  ): Promise<CliqIngressStopOutcome> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const bounded = new Promise<CliqIngressStopOutcome>((resolve) => {
+      if (signal.aborted) {
+        resolve("cancelled");
+        return;
+      }
+      timer = setTimeout(() => resolve("pending"), this.stopWaitMs);
+      timer.unref?.();
+      onAbort = () => resolve("cancelled");
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([
+        call.then((ok): CliqIngressStopOutcome => (ok ? "stopped" : "rejected")),
+        bounded,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      timer.unref?.();
+      signal.addEventListener("abort", finish, { once: true });
+    });
+  }
+
+  private beginStop(
+    accountId: string,
+    slot: CliqIngressMonitorSlot,
+  ): CliqIngressStopState {
+    if (slot.stop) return slot.stop;
+    let resolveDone: (stopped: boolean) => void = () => {};
+    const done = new Promise<boolean>((resolve) => {
+      resolveDone = resolve;
+    });
+    const state: CliqIngressStopState = {
+      controller: new AbortController(),
+      done,
+      attempts: 0,
+    };
+    slot.stop = state;
+    void this.runStopLoop(accountId, slot, state, resolveDone);
+    return state;
+  }
+
+  private async runStopLoop(
+    accountId: string,
+    slot: CliqIngressMonitorSlot,
+    state: CliqIngressStopState,
+    resolveDone: (stopped: boolean) => void,
+  ): Promise<void> {
+    const signal = state.controller.signal;
+    let stopped = false;
+    try {
+      let call: Promise<boolean> | undefined;
+      while (!signal.aborted && this.monitors.get(accountId) === slot) {
+        if (!call) {
+          state.attempts += 1;
+          call = Promise.resolve()
+            .then(() => slot.monitor.stop())
+            .then(
+              () => true,
+              () => false,
+            );
+        }
+        const outcome = await this.awaitStopCall(call, signal);
+        if (outcome === "cancelled") break;
+        if (outcome === "pending") {
+          if (await this.provenStoppedAndIdle(slot)) {
+            stopped = true;
+            break;
+          }
+          continue;
+        }
+        if (outcome === "stopped") {
+          stopped = true;
+          break;
+        }
+        call = undefined;
+        if (await this.provenStoppedAndIdle(slot)) {
+          stopped = true;
+          break;
+        }
+        await this.sleepUnlessAborted(this.stopRetryDelayMs(state.attempts), signal);
+      }
+    } catch {
+      stopped = false;
+    } finally {
+      if (stopped && !signal.aborted && this.monitors.get(accountId) === slot) {
+        this.completeStop(accountId, slot);
+      } else {
+        stopped = false;
+      }
+      resolveDone(stopped);
+    }
+  }
+
+  private completeStop(accountId: string, slot: CliqIngressMonitorSlot): void {
+    if (this.monitors.get(accountId) === slot) this.monitors.delete(accountId);
+    const live = this.generations.get(accountId);
+    if (live && live.phase === "stopping" && live.controller.signal.aborted) {
+      live.phase = "stopped";
+      live.detach();
+    }
+    this.resumePendingStart(accountId);
+  }
+
+  private cancelSlotStop(slot: CliqIngressMonitorSlot): void {
+    slot.stop?.controller.abort();
+  }
+
+  private resumePendingStart(accountId: string): void {
+    const generation = this.generations.get(accountId);
+    if (!generation || generation.phase !== "blocked") return;
+    const options = generation.pendingOptions;
+    if (!options || generation.controller.signal.aborted) return;
+    generation.pendingOptions = undefined;
+    generation.phase = "starting";
+    const task = this.runExclusive(accountId, () =>
+      this.runStart(accountId, generation, options),
+    );
+    generation.startTask = task;
+    void task.catch(() => {});
+    const resume = generation.resume;
+    generation.resume = undefined;
+    resume?.resolve(task);
+  }
+
+  async awaitStart(
+    accountId: string,
+    abortSignal: AbortSignal | undefined,
+  ): Promise<CliqIngressStartResult> {
+    for (;;) {
+      const generation = this.generations.get(accountId);
+      if (
+        !generation ||
+        generation.lifecycleSignal !== abortSignal ||
+        generation.controller.signal.aborted
+      ) {
+        return "superseded";
+      }
+      if (generation.phase === "active") return "already-running";
+      if (generation.phase === "unavailable") return "unavailable";
+      const pending = generation.phase === "blocked" ? generation.resume?.promise : undefined;
+      const task = generation.startTask;
+      const pendingTask = pending ?? task;
+      if (!pendingTask) return "superseded";
+      const abort = this.watchAbort(generation.controller.signal);
+      try {
+        const result = await Promise.race([
+          pendingTask,
+          abort.settled.then((): CliqIngressStartResult => "superseded"),
+        ]);
+        if (result !== "blocked" || pending !== undefined) return result;
+      } finally {
+        abort.dispose();
+      }
+    }
   }
 
   /**
    * Create + start + register the account's monitor. Called by the account
-   * lifecycle only; the route never spawns monitors.
+   * lifecycle only; the route never spawns monitors. A repeated call with
+   * the same lifecycle signal joins the in-flight start instead of
+   * replacing it.
    */
   async startAccount(
     accountId: string,
     options: CliqIngressStartOptions,
   ): Promise<CliqIngressStartResult> {
+    const existing = this.generations.get(accountId);
+    if (options.abortSignal?.aborted) {
+      if (!existing) this.installGeneration(accountId, options.abortSignal);
+      return "superseded";
+    }
+    if (
+      existing &&
+      options.abortSignal !== undefined &&
+      existing.lifecycleSignal === options.abortSignal &&
+      !existing.controller.signal.aborted
+    ) {
+      if (existing.phase === "active") return "already-running";
+      if (existing.phase === "blocked") {
+        if (existing.pendingOptions) return "blocked";
+        if (existing.startTask) return existing.startTask;
+      }
+      if (existing.phase === "starting" && existing.startTask) {
+        return existing.startTask;
+      }
+    }
+    const generation = this.installGeneration(accountId, options.abortSignal);
+    const task = this.runExclusive(accountId, () =>
+      this.runStart(accountId, generation, options),
+    );
+    generation.startTask = task;
+    return task;
+  }
+
+  private async runStart(
+    accountId: string,
+    generation: CliqIngressAccountGeneration,
+    options: CliqIngressStartOptions,
+  ): Promise<CliqIngressStartResult> {
+    const current = () => this.generations.get(accountId) === generation;
+    const accountSignal = generation.controller.signal;
+    if (!current() || accountSignal.aborted) return "superseded";
+    const stale = this.monitors.get(accountId);
+    if (stale) {
+      generation.phase = "blocked";
+      const state = this.beginStop(accountId, stale);
+      const abort = this.watchAbort(accountSignal);
+      try {
+        await this.within(
+          Promise.race([state.done, abort.settled]),
+          this.stopWaitMs,
+        );
+      } finally {
+        abort.dispose();
+      }
+      if (!current() || accountSignal.aborted) return "superseded";
+      if (this.monitors.get(accountId) === stale) {
+        generation.pendingOptions = options;
+        this.armResume(generation);
+        return "blocked";
+      }
+      generation.pendingOptions = undefined;
+      generation.phase = "starting";
+    }
+    if (!current() || accountSignal.aborted) return "superseded";
     if (!this.surface || !this.surface.isAvailable()) {
+      generation.phase = "unavailable";
       this.logFallbackOnce(
         "runtime.state.openChannelIngressQueue is not available on this OpenClaw install",
       );
       return "unavailable";
     }
-    const existing = this.monitors.get(accountId);
-    if (existing && !existing.isStopped()) {
-      this.delivers.set(accountId, options.deliver ?? resolveDeliveryCallback());
-      return "already-running";
-    }
     const queue = this.surface.openQueue(accountId);
+    if (!current() || accountSignal.aborted) return "superseded";
     if (!queue) {
-      this.unavailableAccounts.add(accountId);
+      generation.phase = "unavailable";
       this.logFallbackOnce(
         `openChannelIngressQueue returned no queue for account ${accountId}`,
       );
       return "unavailable";
     }
-    this.unavailableAccounts.delete(accountId);
     const codec = createCliqIngressPayloadCodec();
     const deliver = options.deliver ?? resolveDeliveryCallback();
     const monitor = createChannelIngressMonitor<
@@ -501,15 +1029,42 @@ export class CliqIngressMonitorRegistry {
         const bound = bindIngressLifecycleToReplyOptions(
           lifecycle,
         ).turnAdoptionLifecycle;
-        await holdDispatchForSmoke(raw.parsed.messageId);
-        try {
-          const outcome = await deliver(raw, bound);
-          if (outcome.kind === "failed") {
-            return { kind: "failed-retryable", error: outcome.error };
+        await holdDispatchForSmoke(raw.parsed.messageId, accountSignal);
+        const handleFailure = async (
+          err: unknown,
+        ): Promise<ChannelIngressMonitorDeliveryResult> => {
+          if (isCliqConsumerClosedError(err)) {
+            generation.closedConsumerFailures += 1;
+            const attempts = generation.closedConsumerFailures;
+            if (attempts >= this.consumerClosedMaxAttempts) {
+              console.warn(
+                `[cliq] consumer is closed persisted across ${attempts} ingress attempts for account ${accountId}; aborting wedged monitor generation instead of retrying.`,
+              );
+              generation.pendingOptions = undefined;
+              if (generation.phase !== "stopped") generation.phase = "stopping";
+              generation.controller.abort();
+              const liveSlot = this.monitors.get(accountId);
+              if (liveSlot && liveSlot.owner === generation) {
+                this.beginStop(accountId, liveSlot);
+              }
+              return { kind: "failed-retryable", error: err };
+            }
+            const delayMs = this.consumerClosedDelayMs(attempts);
+            await this.sleepUnlessAborted(delayMs, accountSignal);
+            return { kind: "failed-retryable", error: err };
           }
+          generation.closedConsumerFailures = 0;
+          return { kind: "failed-retryable", error: err };
+        };
+        try {
+          const outcome = await deliver(raw, bound, accountSignal);
+          if (outcome.kind === "failed") {
+            return await handleFailure(outcome.error);
+          }
+          generation.closedConsumerFailures = 0;
           return { kind: "completed" };
         } catch (err) {
-          return { kind: "failed-retryable", error: err };
+          return await handleFailure(err);
         }
       },
       pollIntervalMs: 250,
@@ -518,43 +1073,86 @@ export class CliqIngressMonitorRegistry {
         resolveNonRetryableFailure: resolveCliqIngressNonRetryableFailure,
       },
       admissionMode: "while-running",
-      abortSignal: options.abortSignal,
+      abortSignal: accountSignal,
       createStoppedError: () =>
         new Error("cliq ingress monitor is stopped (account not ready)."),
     });
+    if (!current() || accountSignal.aborted) return "superseded";
+    const slot: CliqIngressMonitorSlot = {
+      owner: generation,
+      monitor: monitor as CliqIngressMonitor,
+    };
+    this.monitors.set(accountId, slot);
     try {
       monitor.start();
     } catch (err) {
+      this.monitors.delete(accountId);
+      generation.phase = "unavailable";
       this.logFallbackOnce(
         `monitor start failed for account ${accountId}: ${String(err)}`,
       );
       return "unavailable";
     }
-    this.monitors.set(accountId, monitor as CliqIngressMonitor);
-    this.delivers.set(accountId, deliver);
+    if (!current() || accountSignal.aborted) {
+      this.beginStop(accountId, slot);
+      return "superseded";
+    }
+    generation.startTask = undefined;
+    generation.phase = "active";
     return "started";
   }
 
   /**
    * Stop + unregister the account's monitor. Idempotent; unknown accounts
-   * resolve without error so lifecycle teardown stays crash-free.
+   * resolve without error so lifecycle teardown stays crash-free. The wait
+   * is bounded; an unresolved stop keeps retrying in the background and
+   * keeps the monitor registered and unready. A stop carrying a lifecycle
+   * signal that is not the live generation's is ignored.
    */
-  async stopAccount(accountId: string): Promise<void> {
-    const monitor = this.monitors.get(accountId);
-    this.monitors.delete(accountId);
-    this.delivers.delete(accountId);
-    if (!monitor) return;
-    try {
-      await monitor.stop();
-    } catch {
-      /* already stopped / already disposed */
+  async stopAccount(
+    accountId: string,
+    options?: CliqIngressStopOptions,
+  ): Promise<boolean> {
+    const generation = this.generations.get(accountId);
+    if (!generation) return true;
+    if (
+      options?.abortSignal !== undefined &&
+      generation.lifecycleSignal !== options.abortSignal
+    ) {
+      return false;
     }
+    if (generation.phase !== "stopped") generation.phase = "stopping";
+    generation.pendingOptions = undefined;
+    generation.controller.abort();
+    await this.runExclusive(accountId, () =>
+      this.stopGeneration(accountId, generation),
+    );
+    return (
+      this.generations.get(accountId) === generation &&
+      !this.monitors.has(accountId)
+    );
+  }
+
+  private async stopGeneration(
+    accountId: string,
+    generation: CliqIngressAccountGeneration,
+  ): Promise<void> {
+    if (this.generations.get(accountId) !== generation) return;
+    const slot = this.monitors.get(accountId);
+    if (slot) {
+      const state = this.beginStop(accountId, slot);
+      await this.within(state.done, this.stopWaitMs);
+    }
+    if (this.generations.get(accountId) !== generation) return;
+    if (this.monitors.get(accountId) !== undefined) return;
+    generation.phase = "stopped";
+    generation.detach();
   }
 
   /** Stop every monitor (process shutdown / tests). */
   async stopAll(): Promise<void> {
-    const ids = [...this.monitors.keys()];
-    for (const id of ids) await this.stopAccount(id);
+    const ids = new Set([...this.monitors.keys(), ...this.generations.keys()]);
+    await Promise.all([...ids].map((id) => this.stopAccount(id)));
   }
 
   /**
@@ -580,14 +1178,12 @@ export class CliqIngressMonitorRegistry {
       );
       return { kind: "unavailable" };
     }
-    if (this.unavailableAccounts.has(accountId)) {
-      // The opener exists but cannot open this account's queue (older
-      // runtime that still gates the queue): treat like a missing surface so
-      // the route keeps the pre-queue behaviour instead of failing 503.
+    if (this.isAccountStopping(accountId)) return { kind: "not_ready" };
+    if (this.generations.get(accountId)?.phase === "unavailable") {
       return { kind: "unavailable" };
     }
-    let monitor = this.monitors.get(accountId);
-    if (!monitor || monitor.isStopped()) {
+    let monitor = this.readyMonitor(accountId);
+    if (!monitor) {
       // The HTTP route can serve before the account lifecycle finishes
       // `startAccount` (the gateway reports ready as soon as the port
       // answers). Cliq's own webhook timeout is far larger, so wait a
@@ -595,18 +1191,30 @@ export class CliqIngressMonitorRegistry {
       // with a 503 that costs a redelivery.
       const deadline = Date.now() + (options?.waitReadyMs ?? this.readyWaitMs);
       while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        monitor = this.monitors.get(accountId);
-        if (monitor && !monitor.isStopped()) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (this.isAccountStopping(accountId)) return { kind: "not_ready" };
+        if (this.generations.get(accountId)?.phase === "unavailable") {
+          return { kind: "unavailable" };
+        }
+        monitor = this.readyMonitor(accountId);
+        if (monitor) break;
       }
-      if (!monitor || monitor.isStopped()) return { kind: "not_ready" };
+      if (!monitor) return { kind: "not_ready" };
     }
     const raw: CliqIngressRawEvent = {
       parsed,
       accountId,
       receivedAt: Date.now(),
     };
-    const outcome = await monitor.admit(raw);
+    let outcome: Awaited<ReturnType<CliqIngressMonitor["admit"]>>;
+    try {
+      outcome = await monitor.admit(raw);
+    } catch (err) {
+      if (this.isAccountStopping(accountId) || !this.readyMonitor(accountId)) {
+        return { kind: "not_ready" };
+      }
+      throw err;
+    }
     if (outcome.kind === "ignored") return { kind: "ignored" };
     if (outcome.queueResult.duplicate) {
       return { kind: "duplicate", queueKind: outcome.queueResult.kind };
@@ -618,22 +1226,33 @@ export class CliqIngressMonitorRegistry {
   setForAccount(
     accountId: string,
     monitor: CliqIngressMonitor | null,
-    deliver?: CliqIngressDeliverFn,
+    _deliver?: CliqIngressDeliverFn,
   ): void {
     if (monitor === null) {
+      const existing = this.generations.get(accountId);
+      const slot = this.monitors.get(accountId);
       this.monitors.delete(accountId);
-      this.delivers.delete(accountId);
+      this.generations.delete(accountId);
+      if (slot) this.cancelSlotStop(slot);
+      if (existing) this.retireGeneration(existing);
       return;
     }
-    this.monitors.set(accountId, monitor);
-    if (deliver) this.delivers.set(accountId, deliver);
+    const generation = this.installGeneration(accountId, undefined);
+    generation.phase = "active";
+    this.monitors.set(accountId, { owner: generation, monitor });
   }
 
   /** Test hook: reset registry state between cases. */
   resetForTest(): void {
+    for (const slot of this.monitors.values()) {
+      this.cancelSlotStop(slot);
+    }
+    for (const generation of this.generations.values()) {
+      this.retireGeneration(generation);
+    }
     this.monitors.clear();
-    this.delivers.clear();
-    this.unavailableAccounts.clear();
+    this.generations.clear();
+    this.transitions.clear();
     this.loggedFallback = false;
   }
 

@@ -68,7 +68,12 @@ import {
 } from "./src/webhook-probe.js";
 import { recordCliqActivity } from "./src/activity.js";
 import { resolveCliqDetachedWebhookWork } from "./src/detached-dispatch.js";
-import { admitCliqEvent, configureCliqIngress, setCliqIngressDeliveryCallback } from "./src/ingress-runtime.js";
+import {
+  admitCliqEvent,
+  configureCliqIngress,
+  getCliqIngressMonitorRegistry,
+  setCliqIngressDeliveryCallback,
+} from "./src/ingress-runtime.js";
 import {
   createCliqHandlerScriptReader,
   type CliqHandlerScriptRecord,
@@ -354,6 +359,7 @@ export default defineChannelPluginEntry({
     setCliqIngressDeliveryCallback(async (
       raw: { parsed: ParsedCliqInbound; accountId: string; receivedAt: number },
       turnAdoptionLifecycle: CliqTurnAdoptionLifecycle,
+      accountAbortSignal?: AbortSignal,
     ) => {
       try {
         // Re-resolve the account at dispatch time so a config edit between
@@ -380,6 +386,7 @@ export default defineChannelPluginEntry({
             api.logger.error?.(formatCliqDeliveryFailure(err, info));
           },
           turnAdoptionLifecycle,
+          accountAbortSignal,
         });
         return { kind: "completed" } as const;
       } catch (err) {
@@ -837,6 +844,8 @@ export default defineChannelPluginEntry({
           }
           api.logger.error?.(formatCliqDeliveryFailure(err, info));
         };
+        const ingress = getCliqIngressMonitorRegistry();
+        const ingressAccountId = account.accountId ?? CLIQ_DEFAULT_ACCOUNT_ID;
 
         // A bounded safety net for messages that existed in Cliq but never
         // became webhook turns. It is deliberately event-triggered by this
@@ -924,6 +933,7 @@ export default defineChannelPluginEntry({
                 parsed: recoveredParsed,
                 onError: onInboundError,
                 client,
+                accountAbortSignal: ingress.getAccountAbortSignal(ingressAccountId),
               });
               await commitCliqMessage(recoveredClaim.key);
               recovered++;
@@ -1090,6 +1100,7 @@ export default defineChannelPluginEntry({
           : null;
 
         let dispatchPromise: Promise<void> | undefined;
+        const accountAbortSignal = ingress.getAccountAbortSignal(ingressAccountId);
         const dispatch = (): Promise<void> => {
           dispatchPromise ??= dispatchCliqInbound({
             runtime,
@@ -1097,6 +1108,7 @@ export default defineChannelPluginEntry({
             account,
             parsed,
             onError: onInboundError,
+            accountAbortSignal,
           }).then((result) => {
             void commitCliqMessage(claim?.key ?? null);
             return result;

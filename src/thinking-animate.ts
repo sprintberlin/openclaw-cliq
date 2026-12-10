@@ -72,6 +72,7 @@ export interface StartThinkingAnimationOptions {
   frames?: readonly string[];
   intervalMs?: number;
   maxDurationMs?: number;
+  signal?: AbortSignal;
   onError?: (err: unknown, info: { kind: string }) => void;
   /**
    * Optional scheduler (defaults to global `setTimeout`/`clearTimeout`).
@@ -106,7 +107,7 @@ export function startThinkingAnimation(
   opts: StartThinkingAnimationOptions,
 ): ThinkingAnimation | null {
   const frames = resolveThinkingFrames(opts.mode, opts.frames);
-  if (!frames) return null;
+  if (!frames || opts.signal?.aborted) return null;
 
   const intervalMs = Math.max(
     MIN_CLIQ_THINKING_ANIMATE_INTERVAL_MS,
@@ -142,9 +143,14 @@ export function startThinkingAnimation(
 
   const markStopped = (): void => {
     stopped = true;
+    opts.signal?.removeEventListener("abort", onAbort);
     if (handle === null) return;
     scheduler.clearTimeout(handle);
     handle = null;
+  };
+
+  const onAbort = (): void => {
+    markStopped();
   };
 
   const stop = async (): Promise<void> => {
@@ -195,6 +201,8 @@ export function startThinkingAnimation(
       });
     }, intervalMs);
   };
+
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
 
   // First advance after one interval (the placeholder itself is frame 0).
   scheduleNext();

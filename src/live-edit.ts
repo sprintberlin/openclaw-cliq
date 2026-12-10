@@ -150,6 +150,12 @@ export interface LiveEditDeliverOptions {
   now?: () => number;
   /** Sleep used for throttling + rate-limit backoff (tests inject their own). */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Optional abort signal (e.g. account shutdown or aborted turn claim).
+   * Aborting cancels pending throttle and 429 backoff timers immediately and
+   * stops further edits or fallback sends on this turn.
+   */
+  signal?: AbortSignal;
   logger?: CliqLogger;
 }
 
@@ -249,8 +255,50 @@ export function createLiveEditDeliver(
     : undefined;
   const minEditIntervalMs = Math.max(0, opts.minEditIntervalMs ?? 0);
   const now = opts.now ?? (() => Date.now());
-  const sleep =
-    opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const signal = opts.signal;
+  const waitMsWithAbort = async (
+    ms: number,
+    extra?: { registerWake?: (wake: () => void) => void },
+  ): Promise<"elapsed" | "woken" | "aborted"> => {
+    if (signal?.aborted) return "aborted";
+    if (opts.sleep) {
+      return await new Promise<"elapsed" | "woken" | "aborted">((resolve) => {
+        let settled = false;
+        const finish = (outcome: "elapsed" | "woken" | "aborted") => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          resolve(outcome);
+        };
+        const onAbort = () => finish("aborted");
+        signal?.addEventListener("abort", onAbort, { once: true });
+        extra?.registerWake?.(() => finish("woken"));
+        void opts.sleep!(ms).then(
+          () => finish("elapsed"),
+          () => finish("elapsed"),
+        );
+      });
+    }
+    return await new Promise<"elapsed" | "woken" | "aborted">((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (outcome: "elapsed" | "woken" | "aborted") => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener("abort", onAbort);
+        resolve(outcome);
+      };
+      const onAbort = () => finish("aborted");
+      signal?.addEventListener("abort", onAbort, { once: true });
+      extra?.registerWake?.(() => finish("woken"));
+      timer = setTimeout(() => finish("elapsed"), ms);
+      timer.unref?.();
+    });
+  };
 
   const stats: LiveEditDeliverStats = {
     sends: 0,
@@ -309,7 +357,7 @@ export function createLiveEditDeliver(
 
   type FallbackReason = "edit_failed" | "chat_id_unavailable" | "draft_uneditable";
   type EditFailure = { ok: false; reason: FallbackReason; error?: unknown };
-  type EditOutcome = { ok: true } | EditFailure;
+  type EditOutcome = { ok: true } | EditFailure | { ok: false; reason: "aborted" };
   const targetKind = isDm ? "dm" : "channel";
   const runFallback = async <T>(
     reason: FallbackReason,
@@ -405,14 +453,14 @@ export function createLiveEditDeliver(
 
   const clearProgressDraft = async (): Promise<void> => {
     if (!progressDraftActive && !progressDraftStale) return;
+    if (signal?.aborted) return;
     placeholderConsumed = true;
-    const retired = (
-      await editDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
-        final: true,
-        allowShrink: true,
-      })
-    ).ok;
-    if (retired) {
+    const outcome = await editDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
+      final: true,
+      allowShrink: true,
+    });
+    if (!outcome.ok && outcome.reason === "aborted") return;
+    if (outcome.ok) {
       accumulated = "";
       latestSnapshot = "";
       pendingDraftText = undefined;
@@ -489,6 +537,7 @@ export function createLiveEditDeliver(
     richText: string,
     editOpts: { throttle?: boolean; final?: boolean; allowShrink?: boolean } = {},
   ): Promise<EditOutcome> => {
+    if (signal?.aborted) return { ok: false, reason: "aborted" };
     if (!draftMessageId || !draftChatId) return { ok: false, reason: "chat_id_unavailable" };
     if (appliedDraftText === richText) {
       stats.skippedUnchanged++;
@@ -533,16 +582,19 @@ export function createLiveEditDeliver(
       let target = richText;
       let isFinal = Boolean(editOpts.final);
       for (;;) {
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
         if (!isFinal && minEditIntervalMs > 0 && lastEditAt !== undefined) {
           const waitMs = lastEditAt + minEditIntervalMs - now();
           if (waitMs > 0) {
-            await Promise.race([
-              sleep(waitMs),
-              new Promise<void>((resolve) => {
-                wakeThrottle = resolve;
-              }),
-            ]);
+            const waited = await waitMsWithAbort(waitMs, {
+              registerWake: (wake) => {
+                wakeThrottle = wake;
+              },
+            });
             wakeThrottle = undefined;
+            if (waited === "aborted" || signal?.aborted) {
+              return { ok: false, reason: "aborted" };
+            }
             if (pendingDraftText !== undefined) {
               target = pendingDraftText;
               isFinal = pendingDraftIsFinal;
@@ -551,12 +603,14 @@ export function createLiveEditDeliver(
             }
           }
         }
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
         if (appliedDraftText === target) {
           stats.skippedUnchanged++;
           return { ok: true };
         }
         const outcome = await performEdit(target);
         if (!outcome.ok) return outcome;
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
         if (pendingDraftText === undefined) return { ok: true };
         target = pendingDraftText;
         isFinal = pendingDraftIsFinal;
@@ -574,8 +628,10 @@ export function createLiveEditDeliver(
 
   /** Issue one edit call, honoring a Cliq 429 with a bounded backoff retry. */
   const performEdit = async (richText: string): Promise<EditOutcome> => {
+    if (signal?.aborted) return { ok: false, reason: "aborted" };
     if (!draftMessageId || !draftChatId) return { ok: false, reason: "chat_id_unavailable" };
     for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) return { ok: false, reason: "aborted" };
       try {
         await client.editMessage({
           chatId: draftChatId,
@@ -589,10 +645,17 @@ export function createLiveEditDeliver(
       } catch (err) {
         const rateLimited = readEditRateLimit(err);
         if (rateLimited && attempt < MAX_EDIT_RATE_LIMIT_RETRIES) {
+          if (signal?.aborted) return { ok: false, reason: "aborted" };
           stats.rateLimitRetries++;
-          await sleep(rateLimited.retryAfterMs ?? DEFAULT_EDIT_RATE_LIMIT_BACKOFF_MS);
+          const waited = await waitMsWithAbort(
+            rateLimited.retryAfterMs ?? DEFAULT_EDIT_RATE_LIMIT_BACKOFF_MS,
+          );
+          if (waited === "aborted" || signal?.aborted) {
+            return { ok: false, reason: "aborted" };
+          }
           continue;
         }
+        if (signal?.aborted) return { ok: false, reason: "aborted" };
         return await recoverEdit(richText, err);
       }
     }
@@ -819,6 +882,7 @@ export function createLiveEditDeliver(
     // placeholder); subsequent delivers (rare in legacy mode) send fresh.
     let firstDeliverDone = false;
     return attach(async (payload) => {
+      if (signal?.aborted) return;
       // A card reply (channelData.cliqCard) bypasses the text path — Cliq
       // cards carry buttons and must be sent via sendCard, not edited in
       // place. Without this a command menu (/model, /models) with little/no
@@ -858,6 +922,7 @@ export function createLiveEditDeliver(
             sealDraft();
             return;
           }
+          if (edited.reason === "aborted") return;
           stats.editFailures++;
           await safeDeleteDraft();
           await runFallback(edited.reason, edited.error, async () => {
@@ -886,6 +951,7 @@ export function createLiveEditDeliver(
     },
     info?: LiveEditDeliverInfo,
   ) => {
+    if (signal?.aborted) return;
     const isFinalBlock = info?.final === true || info?.kind === "final";
     const isSnapshot = info?.snapshot === true;
     const isProgress = info?.progress === true;
@@ -983,15 +1049,17 @@ export function createLiveEditDeliver(
           return;
         }
       }
-      if ((await editDraft(clipped, {
+      const progressOutcome = await editDraft(clipped, {
         throttle: info?.flush !== true,
         final: info?.flush === true,
         allowShrink: true,
-      })).ok) {
+      });
+      if (progressOutcome.ok) {
         progressDraftActive = true;
         placeholderConsumed = true;
         return;
       }
+      if (progressOutcome.reason === "aborted") return;
       stats.editFailures++;
       progressDraftActive = false;
       progressDraftStale = Boolean(draftMessageId);
@@ -1076,6 +1144,7 @@ export function createLiveEditDeliver(
           sealDraft();
           return;
         }
+        if (edited.reason === "aborted") return;
         stats.editFailures++;
         await safeDeleteDraft();
         await runFallback(edited.reason, edited.error, async () => {
@@ -1134,6 +1203,7 @@ export function createLiveEditDeliver(
       progressDraftStale = false;
       return;
     }
+    if (edited.reason === "aborted") return;
     if (!isSnapshot) accumulated = candidate;
     stats.editFailures++;
     if (hadPlaceholderPending || hadProgressDraft) {

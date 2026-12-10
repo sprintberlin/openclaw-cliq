@@ -8,6 +8,7 @@ import {
   createCliqIngressPayloadCodec,
   resolveCliqIngressFacts,
   resolveCliqIngressNonRetryableFailure,
+  isCliqConsumerClosedError,
   hasStableCliqIngressIdentity,
   type CliqIngressMonitor,
   type CliqIngressRawEvent,
@@ -833,6 +834,683 @@ describe("turn adoption completes the claim (issue #261)", () => {
     } finally {
       await monitor.stop();
     }
+  });
+});
+
+describe("account lifecycle recovery (issue #351)", () => {
+  function surface(store: ReturnType<typeof createTestIngressQueue>) {
+    return {
+      isAvailable: () => true,
+      openQueue: () => store.queue,
+    };
+  }
+
+  function controllableMonitor(options?: { stop?: () => Promise<void> }): CliqIngressMonitor {
+    const state = { running: false, stopped: false };
+    return {
+      admit: async () => ({
+        kind: "durable",
+        queueResult: {
+          kind: "accepted",
+          duplicate: false,
+          record: { id: "m-controlled" },
+        },
+      }),
+      start: () => {
+        state.running = true;
+      },
+      stop: async () => {
+        if (options?.stop) return options.stop();
+        state.running = false;
+        state.stopped = true;
+      },
+      waitForIdle: async () => {},
+      isRunning: () => state.running,
+      isStopped: () => state.stopped,
+    };
+  }
+
+  const registries: CliqIngressMonitorRegistry[] = [];
+
+  afterEach(() => {
+    for (const registry of registries.splice(0)) registry.resetForTest();
+  });
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  function createRegistry(onOpen: () => void = () => {}) {
+    const store = createTestIngressQueue();
+    const registry = new CliqIngressMonitorRegistry({
+      isAvailable: () => true,
+      openQueue: () => {
+        onOpen();
+        return store.queue;
+      },
+    });
+    registry.setStopWaitMs(30);
+    registry.setStopRetryScheduleForTest(5, 20);
+    registries.push(registry);
+    return registry;
+  }
+
+  function scriptedMonitor(
+    behavior: (call: number, markStopped: () => void) => Promise<void>,
+  ) {
+    const state = {
+      running: true,
+      stopped: false,
+      stopCalls: 0,
+      idle: (): Promise<void> => Promise.resolve(),
+    };
+    const markStopped = () => {
+      state.running = false;
+      state.stopped = true;
+    };
+    const monitor: CliqIngressMonitor = {
+      admit: async () => ({
+        kind: "durable",
+        queueResult: {
+          kind: "accepted",
+          duplicate: false,
+          record: { id: "m-scripted" },
+        },
+      }),
+      start: () => {},
+      stop: async () => {
+        state.stopCalls += 1;
+        await behavior(state.stopCalls, markStopped);
+      },
+      waitForIdle: () => state.idle(),
+      isRunning: () => state.running,
+      isStopped: () => state.stopped,
+    };
+    return { monitor, state };
+  }
+
+  it("keeps a rejected stop quarantined, retries it, and replaces it only once stopped", async () => {
+    const runningAtOpen: boolean[] = [];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const old = scriptedMonitor(async (call, markStopped) => {
+      if (call === 1) {
+        await gate;
+        throw new Error("stop rejected");
+      }
+      markStopped();
+    });
+    const registry = createRegistry(() => runningAtOpen.push(old.state.running));
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    expect(runningAtOpen).toEqual([]);
+    expect(registry.isReady("default")).toBe(false);
+    await expect(
+      registry.admitEvent("default", fakeParsed(), { waitReadyMs: 50 }),
+    ).resolves.toEqual({ kind: "not_ready" });
+    release();
+    await vi.waitFor(() => expect(registry.isReady("default")).toBe(true));
+    expect(runningAtOpen).toEqual([false]);
+    expect(old.state.stopCalls).toBe(2);
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("fails closed while stop keeps rejecting and opens no second monitor", async () => {
+    let opens = 0;
+    const old = scriptedMonitor(async (call, markStopped) => {
+      if (call <= 6) throw new Error(`stop rejected ${call}`);
+      markStopped();
+    });
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    await vi.waitFor(() => expect(old.state.stopCalls).toBeGreaterThanOrEqual(4));
+    expect(opens).toBe(0);
+    expect(registry.isReady("default")).toBe(false);
+    expect(registry.hasRegisteredMonitor("default")).toBe(true);
+    await expect(
+      registry.admitEvent("default", fakeParsed(), { waitReadyMs: 50 }),
+    ).resolves.toEqual({ kind: "not_ready" });
+    await vi.waitFor(() => expect(registry.isReady("default")).toBe(true), {
+      timeout: 2000,
+    });
+    expect(old.state.stopCalls).toBe(7);
+    expect(opens).toBe(1);
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("calls stop once while it is unresolved and starts nothing until it settles", async () => {
+    let opens = 0;
+    let finish: () => void = () => {};
+    const old = scriptedMonitor(async (_call, markStopped) => {
+      await new Promise<void>((resolve) => {
+        finish = () => {
+          markStopped();
+          resolve();
+        };
+      });
+    });
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    await sleep(120);
+    expect(old.state.stopCalls).toBe(1);
+    expect(registry.stopAttemptsForTest("default")).toBe(1);
+    expect(opens).toBe(0);
+    expect(registry.isReady("default")).toBe(false);
+    finish();
+    await vi.waitFor(() => expect(registry.isReady("default")).toBe(true));
+    expect(old.state.stopCalls).toBe(1);
+    expect(opens).toBe(1);
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("does not accept a stopped flag as proof while deliveries are still in flight", async () => {
+    let opens = 0;
+    let releaseIdle: () => void = () => {};
+    const idleGate = new Promise<void>((resolve) => {
+      releaseIdle = resolve;
+    });
+    const old = scriptedMonitor(async (_call, markStopped) => {
+      markStopped();
+      throw new Error("stop rejected after the stopped flag was set");
+    });
+    old.state.idle = () => idleGate;
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    await sleep(100);
+    expect(opens).toBe(0);
+    expect(registry.isReady("default")).toBe(false);
+    releaseIdle();
+    await vi.waitFor(() => expect(registry.isReady("default")).toBe(true));
+    expect(opens).toBe(1);
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("replaces a monitor whose stop rejected but which is demonstrably stopped and idle", async () => {
+    let opens = 0;
+    const old = scriptedMonitor(async (_call, markStopped) => {
+      markStopped();
+      throw new Error("already stopped");
+    });
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("started");
+    expect(opens).toBe(1);
+    expect(old.state.stopCalls).toBe(1);
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("shutdown cancels a blocked start so the replacement never opens", async () => {
+    let opens = 0;
+    let allow = false;
+    const old = scriptedMonitor(async (_call, markStopped) => {
+      if (!allow) throw new Error("stop rejected");
+      markStopped();
+    });
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+    expect(registry.getAccountAbortSignal("default")?.aborted).toBe(true);
+    allow = true;
+    await vi.waitFor(() => expect(registry.hasRegisteredMonitor("default")).toBe(false));
+    await sleep(60);
+    expect(opens).toBe(0);
+    expect(registry.isReady("default")).toBe(false);
+    await expect(
+      registry.admitEvent("default", fakeParsed(), { waitReadyMs: 50 }),
+    ).resolves.toEqual({ kind: "not_ready" });
+  });
+
+  it("lets only the newest blocked generation start and ignores a stale stop", async () => {
+    let opens = 0;
+    let allow = false;
+    const old = scriptedMonitor(async (_call, markStopped) => {
+      if (!allow) throw new Error("stop rejected");
+      markStopped();
+    });
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", old.monitor);
+    const second = new AbortController();
+    const third = new AbortController();
+    const signals: Array<AbortSignal | undefined> = [];
+    await expect(
+      registry.startAccount("default", { abortSignal: second.signal }),
+    ).resolves.toBe("blocked");
+    await expect(
+      registry.startAccount("default", {
+        abortSignal: third.signal,
+        deliver: async (_raw, _lifecycle, signal) => {
+          signals.push(signal);
+          return { kind: "completed" };
+        },
+      }),
+    ).resolves.toBe("blocked");
+    await registry.stopAccount("default", { abortSignal: second.signal });
+    expect(registry.getAccountAbortSignal("default")?.aborted).toBe(false);
+    allow = true;
+    await vi.waitFor(() => expect(registry.isReady("default")).toBe(true));
+    await sleep(60);
+    expect(opens).toBe(1);
+    await registry.admitEvent("default", fakeParsed({ messageId: "newest-1" }));
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]).toBe(registry.getAccountAbortSignal("default"));
+    expect(signals[0]?.aborted).toBe(false);
+    third.abort();
+    await registry.stopAccount("default", { abortSignal: third.signal });
+  });
+
+  it("joins concurrent starts that share a lifecycle signal", async () => {
+    let opens = 0;
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    const lifecycle = new AbortController();
+    const results = await Promise.all([
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ]);
+    expect(results).toEqual(["started", "started", "started"]);
+    expect(opens).toBe(1);
+    const signal = registry.getAccountAbortSignal("default");
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("already-running");
+    expect(opens).toBe(1);
+    expect(registry.getAccountAbortSignal("default")).toBe(signal);
+    expect(signal?.aborted).toBe(false);
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("cancels the stop retry loop when the registry entry is discarded", async () => {
+    const old = scriptedMonitor(async () => {
+      throw new Error("stop rejected");
+    });
+    const registry = createRegistry();
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    await vi.waitFor(() => expect(old.state.stopCalls).toBeGreaterThanOrEqual(2));
+    registry.setForAccount("default", null);
+    await sleep(30);
+    const settled = old.state.stopCalls;
+    await sleep(100);
+    expect(old.state.stopCalls).toBe(settled);
+  });
+
+  it("refuses admission while a stop is in progress and keeps the readiness wait", async () => {
+    const registry = new CliqIngressMonitorRegistry({
+      isAvailable: () => true,
+      openQueue: () => ({}) as never,
+    });
+    registry.setStopWaitMs(20);
+    let releaseStop: () => void = () => {};
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+    const installed = controllableMonitor({ stop: () => stopGate });
+    installed.start();
+    registry.setForAccount("default", installed);
+    expect(registry.isReady("default")).toBe(true);
+    const stopping = registry.stopAccount("default");
+    const startedAt = Date.now();
+    await expect(
+      registry.admitEvent("default", fakeParsed(), { waitReadyMs: 5000 }),
+    ).resolves.toEqual({ kind: "not_ready" });
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(registry.getAccountAbortSignal("default")?.aborted).toBe(true);
+    releaseStop();
+    await stopping;
+    expect(registry.isReady("default")).toBe(false);
+
+    const waiting = new CliqIngressMonitorRegistry({
+      isAvailable: () => true,
+      openQueue: () => ({}) as never,
+    });
+    const later = controllableMonitor();
+    later.start();
+    setTimeout(() => waiting.setForAccount("default", later), 120);
+    await expect(
+      waiting.admitEvent("default", fakeParsed(), { waitReadyMs: 2000 }),
+    ).resolves.toMatchObject({ kind: "admitted" });
+  });
+
+  it("serializes overlapping start and stop so only the newest generation serves", async () => {
+    const store = createTestIngressQueue();
+    const registry = new CliqIngressMonitorRegistry(surface(store));
+    const first = new AbortController();
+    const second = new AbortController();
+    const signals: Array<AbortSignal | undefined> = [];
+    const started = registry.startAccount("default", {
+      abortSignal: first.signal,
+      deliver: async (_raw, _lifecycle, signal) => {
+        signals.push(signal);
+        return { kind: "completed" };
+      },
+    });
+    const stopped = registry.stopAccount("default", { abortSignal: first.signal });
+    const restarted = registry.startAccount("default", {
+      abortSignal: second.signal,
+      deliver: async (_raw, _lifecycle, signal) => {
+        signals.push(signal);
+        return { kind: "completed" };
+      },
+    });
+    await Promise.all([started, stopped, restarted]);
+    expect(registry.isReady("default")).toBe(true);
+    expect(registry.getAccountAbortSignal("default")?.aborted).toBe(false);
+    first.abort();
+    expect(registry.isReady("default")).toBe(true);
+    await registry.admitEvent("default", fakeParsed({ messageId: "overlap-1" }));
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]?.aborted).toBe(false);
+    expect(signals[0]).toBe(registry.getAccountAbortSignal("default"));
+    second.abort();
+    await registry.stopAccount("default", { abortSignal: second.signal });
+  });
+
+  it("does not start a monitor for an already aborted account", async () => {
+    const store = createTestIngressQueue();
+    const registry = new CliqIngressMonitorRegistry(surface(store));
+    const controller = new AbortController();
+    controller.abort();
+    expect(await registry.startAccount("default", { abortSignal: controller.signal })).toBe(
+      "superseded",
+    );
+    expect(registry.isReady("default")).toBe(false);
+    expect(await registry.admitEvent("default", fakeParsed(), { waitReadyMs: 0 })).toEqual({
+      kind: "not_ready",
+    });
+  });
+
+  it("ignores a stale lifecycle stop after the account has restarted", async () => {
+    const store = createTestIngressQueue();
+    const registry = new CliqIngressMonitorRegistry(surface(store));
+    const stale = new AbortController();
+    const live = new AbortController();
+    await registry.startAccount("default", { abortSignal: stale.signal });
+    await registry.stopAccount("default", { abortSignal: stale.signal });
+    await registry.startAccount("default", { abortSignal: live.signal });
+    expect(registry.isReady("default")).toBe(true);
+    const liveSignal = registry.getAccountAbortSignal("default");
+    await registry.stopAccount("default", { abortSignal: stale.signal });
+    expect(registry.isReady("default")).toBe(true);
+    expect(registry.getAccountAbortSignal("default")).toBe(liveSignal);
+    stale.abort();
+    expect(registry.isReady("default")).toBe(true);
+    live.abort();
+    expect(await registry.admitEvent("default", fakeParsed(), { waitReadyMs: 0 })).toEqual({
+      kind: "not_ready",
+    });
+    await registry.stopAccount("default", { abortSignal: live.signal });
+  });
+
+  it("keeps an unavailable install on the pre-queue path", async () => {
+    const registry = new CliqIngressMonitorRegistry(null);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await registry.startAccount("default", {})).toBe("unavailable");
+    expect(await registry.admitEvent("default", fakeParsed(), { waitReadyMs: 1000 })).toEqual({
+      kind: "unavailable",
+    });
+    warn.mockRestore();
+  });
+
+  it("follows a blocked start through the restart and resolves superseded on abort", async () => {
+    let opens = 0;
+    let allow = false;
+    const old = scriptedMonitor(async (_call, markStopped) => {
+      if (!allow) throw new Error("stop rejected");
+      markStopped();
+    });
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    expect(await registry.startAccount("default", { abortSignal: lifecycle.signal })).toBe(
+      "blocked",
+    );
+    expect(registry.canReportReady("default", lifecycle.signal)).toBe(false);
+    const waiting = registry.awaitStart("default", lifecycle.signal);
+    let settled = false;
+    void waiting.then(() => {
+      settled = true;
+    });
+    await sleep(80);
+    expect(settled).toBe(false);
+    expect(opens).toBe(0);
+    allow = true;
+    await expect(waiting).resolves.toBe("started");
+    expect(opens).toBe(1);
+    expect(registry.isReady("default")).toBe(true);
+    expect(registry.canReportReady("default", lifecycle.signal)).toBe(true);
+    lifecycle.abort();
+    await expect(registry.awaitStart("default", lifecycle.signal)).resolves.toBe("superseded");
+    expect(registry.canReportReady("default", lifecycle.signal)).toBe(false);
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("aborts a blocked start without waiting out the stop deadline", async () => {
+    let opens = 0;
+    const old = scriptedMonitor(() => new Promise<void>(() => {}));
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setStopWaitMs(3000);
+    registry.setForAccount("default", old.monitor);
+    const lifecycle = new AbortController();
+    const started = registry.startAccount("default", { abortSignal: lifecycle.signal });
+    await sleep(20);
+    const startedAt = Date.now();
+    lifecycle.abort();
+    await expect(started).resolves.toBe("superseded");
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(opens).toBe(0);
+    expect(registry.isReady("default")).toBe(false);
+    registry.setStopWaitMs(30);
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+    expect(opens).toBe(0);
+  });
+
+  it("never lets a memoized rejected stop be mistaken for progress", async () => {
+    let opens = 0;
+    const state = { running: true, stopped: false, stopCalls: 0, idle: false };
+    const rejected = Promise.reject(new Error("stop rejected"));
+    rejected.catch(() => {});
+    const memoized: CliqIngressMonitor = {
+      admit: async () => ({ kind: "ignored" }),
+      start: () => {},
+      stop: () => {
+        state.stopCalls += 1;
+        state.running = false;
+        state.stopped = true;
+        return rejected;
+      },
+      waitForIdle: () => (state.idle ? Promise.resolve() : new Promise<void>(() => {})),
+      isRunning: () => state.running,
+      isStopped: () => state.stopped,
+    };
+    const registry = createRegistry(() => {
+      opens += 1;
+    });
+    registry.setForAccount("default", memoized);
+    const lifecycle = new AbortController();
+    await expect(
+      registry.startAccount("default", { abortSignal: lifecycle.signal }),
+    ).resolves.toBe("blocked");
+    await sleep(120);
+    expect(state.stopCalls).toBeGreaterThanOrEqual(1);
+    expect(opens).toBe(0);
+    expect(registry.hasRegisteredMonitor("default")).toBe(true);
+    expect(registry.isReady("default")).toBe(false);
+    state.idle = true;
+    await vi.waitFor(() => expect(registry.isReady("default")).toBe(true), { timeout: 2000 });
+    expect(opens).toBe(1);
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+  });
+
+  it("does not report a rejected stop as complete", async () => {
+    let stops = 0;
+    const old = scriptedMonitor(async () => {
+      stops += 1;
+      throw new Error("stop rejected");
+    });
+    const registry = createRegistry();
+    registry.setForAccount("default", old.monitor);
+    const stopping = registry.stopAccount("default");
+    await vi.waitFor(() => expect(stops).toBeGreaterThanOrEqual(1));
+    expect(registry.hasRegisteredMonitor("default")).toBe(true);
+    expect(registry.canReportReady("default", undefined)).toBe(false);
+    const startedAt = Date.now();
+    await expect(
+      registry.admitEvent("default", fakeParsed(), { waitReadyMs: 5000 }),
+    ).resolves.toEqual({ kind: "not_ready" });
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    registry.setForAccount("default", null);
+    await stopping;
+    expect(registry.hasRegisteredMonitor("default")).toBe(false);
+  });
+
+  it("classifies direct and wrapped consumer-is-closed errors", () => {
+    expect(isCliqConsumerClosedError(new Error("Plugin cliq consumer is closed"))).toBe(true);
+    expect(
+      isCliqConsumerClosedError(
+        new Error("dispatch failed", { cause: new Error("Plugin cliq consumer is closed") }),
+      ),
+    ).toBe(true);
+    expect(isCliqConsumerClosedError("Plugin cliq consumer is closed")).toBe(true);
+    expect(isCliqConsumerClosedError(new Error("ECONNRESET"))).toBe(false);
+    expect(isCliqConsumerClosedError(null)).toBe(false);
+  });
+
+  it("backs off exponentially on consumer-is-closed failures and aborts a wedged generation", async () => {
+    const store = createTestIngressQueue();
+    const registry = new CliqIngressMonitorRegistry(surface(store));
+    registries.push(registry);
+    registry.setConsumerClosedBackoffForTest(20, 200, 3);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const lifecycle = new AbortController();
+    const timestamps: number[] = [];
+    await registry.startAccount("default", {
+      abortSignal: lifecycle.signal,
+      deliver: async () => {
+        timestamps.push(Date.now());
+        return { kind: "failed", error: new Error("Plugin cliq consumer is closed") };
+      },
+    });
+    const accountSignal = registry.getAccountAbortSignal("default");
+    expect(accountSignal?.aborted).toBe(false);
+    // Admit three distinct lanes so retries run immediately back-to-back without
+    // waiting on per-lane queue retry delay, proving the registry's own backoff
+    // and circuit breaker.
+    await registry.admitEvent("default", fakeParsed({ messageId: "cc-1", chatId: "c1" }));
+    await registry.admitEvent("default", fakeParsed({ messageId: "cc-2", chatId: "c2" }));
+    await registry.admitEvent("default", fakeParsed({ messageId: "cc-3", chatId: "c3" }));
+    await vi.waitFor(() => expect(accountSignal?.aborted).toBe(true), { timeout: 3000 });
+    await vi.waitFor(() => expect(registry.hasRegisteredMonitor("default")).toBe(false), {
+      timeout: 3000,
+    });
+    expect(registry.closedConsumerFailuresForTest("default")).toBe(3);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("consumer is closed persisted across 3 ingress attempts"),
+    );
+    // Events stay retryable (not dead-lettered) so a restarted healthy generation can deliver them.
+    expect(store.statusOf("cc-1")).not.toBe("failed");
+    expect(store.statusOf("cc-2")).not.toBe("failed");
+    expect(store.statusOf("cc-3")).not.toBe("failed");
+    warn.mockRestore();
+  });
+
+  it("resets the consumer-is-closed failure counter after a healthy delivery and interrupts backoff on stop", async () => {
+    const store = createTestIngressQueue();
+    const registry = new CliqIngressMonitorRegistry(surface(store));
+    registries.push(registry);
+    registry.setConsumerClosedBackoffForTest(15, 200, 4);
+    const lifecycle = new AbortController();
+    let calls = 0;
+    await registry.startAccount("default", {
+      abortSignal: lifecycle.signal,
+      deliver: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return { kind: "failed", error: new Error("Plugin cliq consumer is closed") };
+        }
+        return { kind: "completed" };
+      },
+    });
+    await registry.admitEvent("default", fakeParsed({ messageId: "cc-recover-1", chatId: "c1" }));
+    await vi.waitFor(() => expect(calls).toBe(1));
+    await registry.admitEvent("default", fakeParsed({ messageId: "cc-recover-2", chatId: "c2" }));
+    await vi.waitFor(() => expect(calls).toBe(2));
+    expect(registry.closedConsumerFailuresForTest("default")).toBe(0);
+    expect(registry.isReady("default")).toBe(true);
+
+    // Now trigger a long backoff and verify account stop aborts it promptly.
+    lifecycle.abort();
+    await registry.stopAccount("default", { abortSignal: lifecycle.signal });
+
+    const second = new AbortController();
+    registry.setConsumerClosedBackoffForTest(5_000, 30_000, 4);
+    let entered = false;
+    await registry.startAccount("default", {
+      abortSignal: second.signal,
+      deliver: async () => {
+        entered = true;
+        throw new Error("Plugin cliq consumer is closed");
+      },
+    });
+    await registry.admitEvent("default", fakeParsed({ messageId: "cc-abort-wait", chatId: "c3" }));
+    await vi.waitFor(() => expect(entered).toBe(true));
+    const startedStopAt = Date.now();
+    second.abort();
+    await registry.stopAccount("default", { abortSignal: second.signal });
+    expect(Date.now() - startedStopAt).toBeLessThan(1_000);
   });
 });
 

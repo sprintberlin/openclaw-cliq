@@ -1,12 +1,167 @@
 import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = join(new URL(".", import.meta.url).pathname, "..");
 const smoke = readFileSync(join(ROOT, "scripts/smoke-gateway.sh"), "utf8");
 
+function section(start: string, end: string): string {
+  const from = smoke.indexOf(start);
+  const to = smoke.indexOf(end, from + 1);
+  expect(from).toBeGreaterThanOrEqual(0);
+  expect(to).toBeGreaterThan(from);
+  return smoke.slice(from, to);
+}
+
+function helperSource(): string {
+  const from = smoke.indexOf("pid_alive() {");
+  const to = smoke.indexOf("\ncleanup() {");
+  expect(from).toBeGreaterThanOrEqual(0);
+  expect(to).toBeGreaterThan(from);
+  return smoke.slice(from, to);
+}
+
+function runHelpers(script: string, timeout = 40_000) {
+  return spawnSync("bash", ["-c", `${helperSource()}\n${script}`], {
+    encoding: "utf8",
+    timeout,
+  });
+}
+
 describe("gateway smoke isolates provider auto-enable env (issue #182)", () => {
   it("unsets OpenRouter / Perplexity keys inherited from the developer shell", () => {
     expect(smoke).toMatch(/unset OPENROUTER_API_KEY PERPLEXITY_API_KEY/);
+  });
+});
+
+describe("gateway smoke crash-before-adoption stage (issue #262)", () => {
+  const stage = section("# Issue #262: an abrupt crash", "echo \"==> [12/12]");
+
+  it("models the crash with an abrupt SIGKILL, never a graceful SIGTERM", () => {
+    expect(stage).toMatch(/crash_pid "\$GATEWAY_PID"/);
+    expect(stage).not.toMatch(/kill "\$GATEWAY_PID"/);
+    expect(stage).not.toMatch(/kill -(TERM|INT|HUP)\b/);
+    expect(stage).not.toMatch(/wait "\$GATEWAY_PID"/);
+  });
+
+  it("proves the latch before the crash and releases it only after", () => {
+    const latch = stage.indexOf('HOLD_FILE.holding');
+    const crash = stage.indexOf('crash_pid "$GATEWAY_PID"');
+    const release = stage.indexOf(': > "$HOLD_FILE"');
+    expect(latch).toBeGreaterThanOrEqual(0);
+    expect(crash).toBeGreaterThan(latch);
+    expect(release).toBeGreaterThan(crash);
+    expect(stage).toMatch(/turns_before" != "0"/);
+  });
+
+  it("still requires exactly one recovered turn and reply, a completed tombstone, and no replay turn", () => {
+    expect(stage).toMatch(/recovery_turns" != "1"/);
+    expect(stage).toMatch(/recovery_sends" != "1"/);
+    expect(stage).toMatch(/row\?\.status !== "completed" \|\| row\.failed_reason != null/);
+    expect(stage).toMatch(/HTTP replay after completion produced another turn/);
+  });
+
+  it("bounds the recovery wait and fails fast if the recovered gateway dies", () => {
+    expect(stage).toMatch(/seq 1 240/);
+    expect(stage).toMatch(/recovered gateway exited before replaying/);
+  });
+
+  it("fails instead of skipping when the pinned runtime must expose the durable queue", () => {
+    expect(stage).toMatch(/SMOKE_REQUIRES_DURABLE" = "1"/);
+    expect(stage).toMatch(/pre-queue fallback path/);
+  });
+});
+
+describe("gateway smoke #351 progress-mode stage", () => {
+  const stage = section("echo \"==> [11c/12]", "# Issue #262: an abrupt crash");
+
+  it("keeps progress mode with the followup queue and durable ack", () => {
+    expect(stage).toMatch(/streaming = \{ mode: "progress" \}/);
+    expect(stage).toMatch(/ackPolicy = "after_receive_record"/);
+    expect(stage).toMatch(/mode: "followup"/);
+  });
+
+  it("requires exactly one reply and one model turn for A, B and the later C", () => {
+    expect(stage).toMatch(/sends_a" != "1" \] \|\| \[ "\$sends_b" != "1"/);
+    expect(stage).toMatch(/turns_a" != "1" \] \|\| \[ "\$turns_b" != "1"/);
+    expect(stage).toMatch(/sends_c" != "1" \] \|\| \[ "\$turns_c" != "1"/);
+  });
+
+  it("requires a refused placeholder delete on the 351 DM that was a real placeholder", () => {
+    expect(stage).toMatch(/op\.operation === "delete" && op\.chatId === "CT_351_dm"/);
+    expect(stage).toMatch(/placeholders\.has\(op\.messageId\)/);
+    expect(stage).toMatch(/delete_351" -lt 1/);
+  });
+
+  it("asserts both the closed-consumer loop and presentation cleanup errors, after the pair and after C", () => {
+    expect(stage).toMatch(/\$LOOP_ERRORS/);
+    expect(stage).toMatch(/\$PRESENTATION_ERRORS/);
+    expect(stage.match(/grep -Ec "\$PRESENTATION_ERRORS"/g)?.length).toBe(2);
+    expect(stage.match(/grep -Ec "\$LOOP_ERRORS"/g)?.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("checks durable state for A, B and C and that nothing is left pending or claimed", () => {
+    expect(stage).toMatch(/351-a.*351-b.*351-c/s);
+    expect(stage).toMatch(/status IN \('pending', 'claimed'\)/);
+    expect(stage).toMatch(/row\?\.status === "completed" && row\.failed_reason == null/);
+  });
+
+  it("matches the Core and plugin error strings that indicate a broken queued presentation", () => {
+    const pattern = /^PRESENTATION_ERRORS='(.*)'$/m.exec(smoke)?.[1];
+    expect(pattern).toBeDefined();
+    const re = new RegExp(pattern!);
+    expect(re.test("followup queue: queued presentation cleanup failed: boom")).toBe(true);
+    expect(re.test("[cliq] delivery failed: kind=queued-followup-reply (x)")).toBe(true);
+    expect(re.test("[cliq] delivery failed: kind=thinking-placeholder-cleanup (x)")).toBe(true);
+    expect(re.test("[cliq] delete non-2xx: status=400 chatId=CT_351_dm kind=delete_unsupported")).toBe(false);
+    expect(re.test("[cliq] delivery failed: kind=final (x)")).toBe(false);
+  });
+});
+
+describe("gateway smoke process helpers are bounded", () => {
+  it("stop_pid force-kills a SIGTERM-ignoring process within its grace and reports failure", () => {
+    const started = Date.now();
+    const run = runHelpers(`
+      bash -c 'trap "" TERM; while :; do sleep 0.2; done' & pid=$!
+      sleep 0.3
+      stop_pid "$pid" 1 2>/dev/null; rc=$?
+      if pid_alive "$pid"; then echo alive; else echo dead; fi
+      echo "rc=$rc"
+    `);
+    expect(run.stdout).toContain("dead");
+    expect(run.stdout).toContain("rc=1");
+    expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
+  it("stop_pid succeeds for a process that honors SIGTERM", () => {
+    const run = runHelpers(`
+      sleep 30 & pid=$!
+      stop_pid "$pid" 5; echo "rc=$?"
+    `);
+    expect(run.stdout).toContain("rc=0");
+  });
+
+  it("crash_pid kills the whole process tree with SIGKILL", () => {
+    const run = runHelpers(`
+      bash -c 'sleep 60 & wait' 2>/dev/null & pid=$!
+      sleep 0.4
+      kids="$(descendant_pids "$pid" | tr '\\n' ' ')"
+      crash_pid "$pid" 2>/dev/null; echo "rc=$?"
+      alive=no
+      for k in $kids; do if pid_alive "$k"; then alive=yes; fi; done
+      echo "children_alive=$alive"
+    `);
+    expect(run.stdout).toContain("rc=0");
+    expect(run.stdout).toContain("children_alive=no");
+  });
+
+  it("crash_pid refuses a process that already exited, so a dead gateway is not counted as a crash", () => {
+    const run = runHelpers(`
+      sleep 0.1 & pid=$!
+      sleep 0.5
+      crash_pid "$pid"; echo "rc=$?"
+    `);
+    expect(run.stdout).toContain("rc=1");
   });
 });

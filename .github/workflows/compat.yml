@@ -4,10 +4,7 @@ name: OpenClaw compatibility
 #
 # The declared build floor is the exact OpenClaw version used for install,
 # typecheck, and build. The resulting artifact must then load on every version
-# in the supported matrix (.github/openclaw-compat.json). The matrix keeps
-# 2026.8.2 as the build floor and also verifies every runtime we deploy or
-# support, currently 2026.9.3, 2026.9.8 (production) and 2026.10.2. Adding a
-# version is a one-file edit; see RELEASING.md.
+# in the supported matrix (.github/openclaw-compat.json).
 #
 # The strategy is therefore:
 #   - typecheck + BUILD against the floor version (`build` in
@@ -188,4 +185,30 @@ jobs:
       - name: Real gateway load + ingress smoke
         env:
           OPENCLAW_SMOKE_SKIP_BUILD: "1"
-        run: npm run smoke:gateway
+          COMPAT_OPENCLAW_VERSION: ${{ matrix.openclaw }}
+        run: |
+          set -euo pipefail
+          smoke_log="$(mktemp)"
+          trap 'rm -f "$smoke_log"' EXIT
+          npm run smoke:gateway 2>&1 | tee "$smoke_log"
+          requires_351="$(node -e '
+            const [a, b, c] = process.argv[1].split(".").map(Number);
+            const [x, y, z] = process.argv[2].split(".").map(Number);
+            process.stdout.write((a > x || (a === x && (b > y || (b === y && c >= z)))) ? "1" : "0");
+          ' "$COMPAT_OPENCLAW_VERSION" 2026.11.5)"
+          if [ "$requires_351" = "1" ]; then
+            if grep -Fq 'SKIP: 351 followup proof' "$smoke_log"; then
+              echo "::error::$COMPAT_OPENCLAW_VERSION skipped the issue #351 followup proof"
+              exit 1
+            fi
+            for evidence in \
+              'OK: second turn was deferred to the active run while latched:' \
+              'OK: both latched same-session replies delivered exactly once' \
+              'OK: no consumer-is-closed/mailbox loop and no presentation cleanup errors (placeholder deletes refused:' \
+              'OK: a later message on the same session was answered exactly once with no mailbox loop; every 351 event is completed in the durable queue with nothing pending or claimed'; do
+              if ! grep -Fq "$evidence" "$smoke_log"; then
+                echo "::error::$COMPAT_OPENCLAW_VERSION smoke omitted required evidence: $evidence"
+                exit 1
+              fi
+            done
+          fi
