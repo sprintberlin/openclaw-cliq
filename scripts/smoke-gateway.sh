@@ -83,11 +83,79 @@ export OPENCLAW_STATE_DIR="$SMOKE_HOME/state"
 export OPENCLAW_CONFIG_PATH="$SMOKE_HOME/state/openclaw.json"
 unset OPENROUTER_API_KEY PERPLEXITY_API_KEY
 PROFILE="ci-smoke"
+DISPATCH_EVIDENCE='lane=session:agent:main:cliq:|message dispatch completed: channel=cliq'
+LOOP_ERRORS='consumer is closed|mailbox execution failed'
+PRESENTATION_ERRORS='queued presentation cleanup failed|progress presentation failed after execution|followup queue: completion delivery failed|followup queue: terminal handling failed|delivery correlation cleanup failed|\[cliq\] delivery failed: kind=(queued-followup-reply|thinking-placeholder-cleanup|thinking-placeholder-cleanup-resolve)'
 GATEWAY_PID=""
 MOCK_PID=""
+DM351_A_PID=""
+DM351_B_PID=""
+pid_alive() {
+  local stat
+  kill -0 "$1" 2>/dev/null || return 1
+  stat="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  stat="${stat#"${stat%%[![:space:]]*}"}"
+  [ -n "$stat" ] && [ "${stat#Z}" = "$stat" ]
+}
+descendant_pids() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null || true); do
+    echo "$child"
+    descendant_pids "$child"
+  done
+}
+any_alive() {
+  local p
+  for p in "$@"; do
+    if pid_alive "$p"; then return 0; fi
+  done
+  return 1
+}
+wait_dead() {
+  local deadline=$((SECONDS + $1))
+  shift
+  while any_alive "$@"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep 0.1
+  done
+  return 0
+}
+stop_pid() {
+  local pid="$1" grace="${2:-30}" forced=0 tree p
+  [ -n "$pid" ] || return 0
+  tree="$pid $(descendant_pids "$pid" | tr '\n' ' ')"
+  kill -TERM "$pid" 2>/dev/null || true
+  if ! wait_dead "$grace" $tree; then
+    forced=1
+    for p in $tree $(descendant_pids "$pid"); do kill -KILL "$p" 2>/dev/null || true; done
+    if ! wait_dead 5 $tree; then
+      echo "FAIL: process tree of $pid survived SIGKILL" >&2
+      return 1
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+  if [ "$forced" -ne 0 ]; then
+    echo "FAIL: process $pid ignored SIGTERM for ${grace}s and needed SIGKILL" >&2
+    return 1
+  fi
+}
+crash_pid() {
+  local pid="$1" tree rc=0 p
+  [ -n "$pid" ] || return 1
+  pid_alive "$pid" || return 1
+  tree="$pid $(descendant_pids "$pid" | tr '\n' ' ')"
+  for p in $tree; do kill -KILL "$p" 2>/dev/null || true; done
+  wait_dead 10 $tree || return 1
+  wait "$pid" 2>/dev/null || rc=$?
+  [ "$rc" -eq 137 ]
+}
 cleanup() {
-  if [ -n "$MOCK_PID" ]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
-  if [ -n "$GATEWAY_PID" ]; then kill "$GATEWAY_PID" 2>/dev/null || true; wait "$GATEWAY_PID" 2>/dev/null || true; fi
+  stop_pid "$DM351_A_PID" 5 || true
+  stop_pid "$DM351_B_PID" 5 || true
+  stop_pid "$GATEWAY_PID" 10 || true
+  stop_pid "$MOCK_PID" 5 || true
   rm -rf "$SMOKE_HOME"
 }
 trap cleanup EXIT
@@ -116,6 +184,10 @@ SMOKE_VERSION="$("${OC[@]}" --version)"
 SMOKE_COPY_INSTALL="$(node -e 'const m = process.argv[1].match(/OpenClaw (\d+)\.(\d+)\.(\d+)/); if (!m) process.exit(1); console.log(Number(m[1]) > 2026 || (Number(m[1]) === 2026 && (Number(m[2]) > 9 || (Number(m[2]) === 9 && Number(m[3]) >= 8))) ? "1" : "0")' "$SMOKE_VERSION")"
 if [ "$SMOKE_COPY_INSTALL" = "1" ]; then
   echo "    Using copied install for $SMOKE_VERSION"
+  SMOKE_STAGE="$SMOKE_HOME/plugin-stage"
+  mkdir -p "$SMOKE_STAGE"
+  tar -C "$ROOT" --exclude='./node_modules' --exclude='./.git' -cf - . | tar -C "$SMOKE_STAGE" -xf -
+  INSTALL_ARGS=(plugins install "$SMOKE_STAGE")
 else
   INSTALL_ARGS+=(--link)
 fi
@@ -270,14 +342,13 @@ if [ "$code" != "503" ]; then
   exit 1
 fi
 echo "OK: configured account missing webhookSecret -> HTTP 503 (no dispatch)"
-if grep -q "lane=session:agent:main:cliq:" "$GW_LOG" 2>/dev/null; then
+if grep -Eq "$DISPATCH_EVIDENCE" "$GW_LOG" 2>/dev/null; then
   echo "FAIL: missing webhookSecret request reached an agent lane" >&2
   exit 1
 fi
 
 # Add the secret and restart the isolated gateway for authenticated ingress.
-kill "$GATEWAY_PID" 2>/dev/null || true
-wait "$GATEWAY_PID" 2>/dev/null || true
+stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly" >&2; tail -n 30 "$GW_LOG" >&2; exit 1; }
 GATEWAY_PID=""
 node -e '
   const fs = require("fs");
@@ -458,16 +529,16 @@ echo "==> [8/12] Asserting the inbound was dispatched to an agent session"
 # diagnostic with `lane=session:agent:main:cliq:` for the dispatched turn.
 # Give the async dispatch a moment to land in the log.
 for _ in $(seq 1 20); do
-  if grep -q "lane=session:agent:main:cliq:" "$GW_LOG" 2>/dev/null; then break; fi
+  if grep -Eq "$DISPATCH_EVIDENCE" "$GW_LOG" 2>/dev/null; then break; fi
   sleep 0.5
 done
-if ! grep -q "lane=session:agent:main:cliq:" "$GW_LOG" 2>/dev/null; then
+if ! grep -Eq "$DISPATCH_EVIDENCE" "$GW_LOG" 2>/dev/null; then
   echo "FAIL: no agent-lane dispatch line in gateway log (inbound was not routed to an agent)." >&2
   echo "--- gateway log ---" >&2
   cat "$GW_LOG" >&2
   exit 1
 fi
-echo "OK: inbound dispatched to an agent session (lane=session:agent:main:cliq:...)"
+echo "OK: inbound dispatched to an agent session"
 # Corroborate the outbound hop ran too (the deliver path attempted OAuth).
 if grep -q "\[cliq\] oauth:" "$GW_LOG" 2>/dev/null; then
   echo "OK: outbound dispatch attempted (oauth path exercised)"
@@ -489,18 +560,16 @@ fi
 # ---------------------------------------------------------------------------
 
 # Stop the Stage-4 gateway -- Stage 4b reconfigures the profile and restarts.
-if [ -n "$GATEWAY_PID" ]; then
-  kill "$GATEWAY_PID" 2>/dev/null || true
-  wait "$GATEWAY_PID" 2>/dev/null || true
-  GATEWAY_PID=""
-fi
+stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly" >&2; tail -n 30 "$GW_LOG" >&2; exit 1; }
+GATEWAY_PID=""
 
 echo "==> [9/12] Starting the Stage-4b mock (OAuth + Cliq send + stub model)"
 MOCK_PORT="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
 MOCK_LOG="$SMOKE_HOME/mock.log"
 SENDS_LOG="$SMOKE_HOME/sends.jsonl"
 MODEL_REQUESTS_LOG="$SMOKE_HOME/model-requests.jsonl"
-node "$ROOT/scripts/stage4b-mock.mjs" "$MOCK_PORT" "$SENDS_LOG" "$MODEL_REQUESTS_LOG" < /dev/null > "$MOCK_LOG" 2>&1 &
+MESSAGE_OPS_LOG="$SMOKE_HOME/message-ops.jsonl"
+node "$ROOT/scripts/stage4b-mock.mjs" "$MOCK_PORT" "$SENDS_LOG" "$MODEL_REQUESTS_LOG" "$MESSAGE_OPS_LOG" < /dev/null > "$MOCK_LOG" 2>&1 &
 MOCK_PID=$!
 # Poll the mock for readiness (a GET hits the 404 path, proving it's up).
 mock_ready=0
@@ -880,7 +949,7 @@ probe_context_turn "group" "user-contextgroup-347" "CT_group_347" "$CONTEXT_GROU
 
 # Synthetic credentials are deliberately distinctive; neither gateway nor
 # mock logs may contain them. This also catches accidental OAuth query logging.
-for secret in smoke-client-secret smoke-webhook-secret stub-key; do
+for secret in smoke-client-secret smoke-webhook-secret stub-key stub-refresh-token; do
   if grep -Fq "$secret" "$GW_LOG" "$MOCK_LOG" 2>/dev/null; then
     echo "FAIL: secret leaked into integration logs: $secret" >&2
     exit 1
@@ -888,20 +957,358 @@ for secret in smoke-client-secret smoke-webhook-secret stub-key; do
 done
 echo "OK: no configured secrets present in gateway or mock logs"
 
-# Issue #262: kill the gateway AFTER the durable ack and BEFORE turn
+restart_gateway() {
+  local log_file="$1"
+  stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly" >&2; tail -n 30 "$GW_LOG" >&2; exit 1; }
+  GATEWAY_PID=""
+  "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
+    --port "$PORT" --auth none --allow-unconfigured \
+    < /dev/null > "$log_file" 2>&1 &
+  GATEWAY_PID=$!
+  local ready_code=""
+  for _ in $(seq 1 60); do
+    if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then
+      echo "FAIL: gateway exited before becoming ready. Log:" >&2
+      cat "$log_file" >&2
+      exit 1
+    fi
+    ready_code="$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 -X GET "$WEBHOOK_URL" 2>/dev/null || true)"
+    if [ "$ready_code" = "405" ]; then
+      for _ in $(seq 1 30); do
+        if grep -Fq "starting passive webhook transport" "$log_file" 2>/dev/null; then
+          sleep 0.5
+          return 0
+        fi
+        sleep 0.25
+      done
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "FAIL: gateway did not become ready. Log:" >&2
+  cat "$log_file" >&2
+  exit 1
+}
+
+echo "==> [11c/12] Issue #351: same-session followup while the first model reply is latched"
+GW351_LOG="$SMOKE_HOME/gateway-351.log"
+node -e '
+  const fs = require("fs");
+  const p = process.env.OPENCLAW_CONFIG_PATH;
+  const c = JSON.parse(fs.readFileSync(p, "utf8"));
+  c.channels.cliq.refreshToken = "stub-refresh-token";
+  c.channels.cliq.thinking = { mode: "placeholder", animate: "off" };
+  c.channels.cliq.streaming = { mode: "progress" };
+  c.channels.cliq.ackPolicy = "after_receive_record";
+  c.messages = c.messages || {};
+  c.messages.queue = Object.assign({}, c.messages.queue, { mode: "followup" });
+  fs.writeFileSync(p, JSON.stringify(c, null, 2));
+'
+run_oc config validate
+restart_gateway "$GW351_LOG"
+
+SMOKE_REQUIRES_DURABLE="$(node -e 'const m = process.argv[1].match(/OpenClaw (\d+)\.(\d+)\.(\d+)/); if (!m) process.exit(1); console.log(Number(m[1]) > 2026 || (Number(m[1]) === 2026 && (Number(m[2]) > 11 || (Number(m[2]) === 11 && Number(m[3]) >= 5))) ? "1" : "0")' "$SMOKE_VERSION")"
+if grep -q "durable ingress queue unavailable" "$GW351_LOG" "$GW_LOG" 2>/dev/null; then
+  if [ "$SMOKE_REQUIRES_DURABLE" = "1" ]; then
+    echo "FAIL: 351 durable stage ran on the pre-queue fallback path on $SMOKE_VERSION" >&2
+    tail -n 40 "$GW351_LOG" >&2
+    exit 1
+  fi
+  echo "SKIP: 351 followup proof needs a runtime exposing openChannelIngressQueue (found $SMOKE_VERSION)"
+else
+
+  count_351_replies() {
+    node - "$MESSAGE_OPS_LOG" "$1" <<'NODE'
+const fs = require("fs");
+const [path, marker] = process.argv.slice(2);
+const ops = fs.readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+console.log(ops.filter((op) => (op.operation === "send" || op.operation === "edit")
+  && typeof op.text === "string" && op.text.includes("stub-reply:") && op.text.includes(marker)).length);
+NODE
+  }
+
+  count_351_turns() {
+    node - "$MESSAGE_OPS_LOG" "$1" <<'NODE'
+const fs = require("fs");
+const [path, marker] = process.argv.slice(2);
+const ops = fs.readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+console.log(ops.filter((op) => op.operation === "model-request" && op.marker === marker).length);
+NODE
+  }
+
+  MARKER_A="stage4b-351-a-$$"
+  MARKER_B="stage4b-351-b-$$"
+  MARKER_C="stage4b-351-c-$$"
+  DM_351_A='{"message":{"text":"'"$MARKER_A"'","id":"dm-351-a"},"user":{"id":"user-351","name":"User Three Five One"},"chat":{"id":"CT_351_dm","type":"single"},"eventId":"evt:351-a"}'
+  DM_351_B='{"message":{"text":"'"$MARKER_B"'","id":"dm-351-b"},"user":{"id":"user-351","name":"User Three Five One"},"chat":{"id":"CT_351_dm","type":"single"},"eventId":"evt:351-b"}'
+  DM_351_C='{"message":{"text":"'"$MARKER_C"'","id":"dm-351-c"},"user":{"id":"user-351","name":"User Three Five One"},"chat":{"id":"CT_351_dm","type":"single"},"eventId":"evt:351-c"}'
+
+  ack_351_a="$(curl -s -w "\n%{http_code} %{time_total}" --max-time 30 -X POST "$WEBHOOK_URL" \
+    -H "x-cliq-webhook-secret: smoke-webhook-secret" \
+    -H "content-type: application/json" --data "$DM_351_A")"
+  code="$(printf "%s" "$ack_351_a" | tail -n1 | cut -d' ' -f1)"
+  assert_status "351 first DM durable ack" 200 "$code"
+
+  held=0
+  for _ in $(seq 1 80); do
+    if grep -q '"operation":"model-held"' "$MESSAGE_OPS_LOG" 2>/dev/null; then held=1; break; fi
+    sleep 0.25
+  done
+  if [ "$held" -ne 1 ]; then
+    echo "FAIL: first 351 model response was never latched" >&2
+    tail -n 40 "$MOCK_LOG" >&2
+    tail -n 40 "$GW351_LOG" >&2
+    exit 1
+  fi
+  echo "OK: first 351 turn latched inside the model call"
+
+  ack_351_b="$(curl -s -w "\n%{http_code} %{time_total}" --max-time 30 -X POST "$WEBHOOK_URL" \
+    -H "x-cliq-webhook-secret: smoke-webhook-secret" \
+    -H "content-type: application/json" --data "$DM_351_B")"
+  body="$(printf "%s" "$ack_351_b" | sed '$d')"
+  code="$(printf "%s" "$ack_351_b" | tail -n1 | cut -d' ' -f1)"
+  ack_seconds="$(printf "%s" "$ack_351_b" | tail -n1 | cut -d' ' -f2)"
+  assert_status "351 second DM durable ack" 200 "$code"
+  if [ "$body" != '{"status":"received"}' ]; then
+    echo "FAIL: 351 second DM body was \"$body\", expected {\"status\":\"received\"}" >&2
+    exit 1
+  fi
+  if ! grep -q '"operation":"model-held"' "$MESSAGE_OPS_LOG" 2>/dev/null; then
+    echo "FAIL: 351 second DM was acknowledged after the latch was released" >&2
+    exit 1
+  fi
+  ack_blocking="$(node -e 'process.stdout.write(Number(process.argv[1]) >= 20 ? "1" : "0")' "$ack_seconds")"
+  if [ "$ack_blocking" = "1" ]; then
+    echo "FAIL: 351 durable ack blocked on dispatch for ${ack_seconds}s" >&2
+    exit 1
+  fi
+  echo "OK: second DM durably acknowledged in ${ack_seconds}s while the first turn was still latched"
+
+  deferred_351=0
+  for _ in $(seq 1 120); do
+    if node - "$MESSAGE_OPS_LOG" "$OPENCLAW_STATE_DIR/state/openclaw.sqlite" <<'NODE'
+const fs = require("fs");
+const { DatabaseSync } = require("node:sqlite");
+const [opsPath, dbPath] = process.argv.slice(2);
+const ops = fs.readFileSync(opsPath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+const held = ops.findIndex((op) => op.operation === "model-held");
+const released = ops.findIndex((op) => op.operation === "model-release");
+const requestedB = ops.some((op) => op.operation === "model-request" && /stage4b-351-b-/.test(op.marker ?? ""));
+if (held < 0 || released >= 0 || requestedB) process.exit(1);
+const placeholders = ops.filter((op) => op.operation === "send" && op.to === "user-351" && op.text === "\u{1F4AD} \u2026");
+const secondPlaceholder = placeholders[1];
+if (!secondPlaceholder) process.exit(1);
+const retired = ops.some((op, index) => index > held
+  && (op.operation === "delete" || op.operation === "edit")
+  && op.chatId === "CT_351_dm" && op.messageId === secondPlaceholder.messageId);
+if (!retired) process.exit(1);
+let db;
+try {
+  db = new DatabaseSync(dbPath, { readOnly: true });
+  const rows = db.prepare(
+    "SELECT event_id, status FROM channel_ingress_events WHERE channel_id = 'cliq' AND (event_id LIKE '%351-a' OR event_id LIKE '%351-b')",
+  ).all();
+  const statusOf = (suffix) => rows.find((row) => row.event_id.endsWith(suffix))?.status;
+  if (statusOf("351-a") !== "completed" || statusOf("351-b") !== "claimed") process.exit(1);
+} catch {
+  process.exit(1);
+} finally {
+  db?.close();
+}
+NODE
+    then deferred_351=1; break; fi
+    sleep 0.25
+  done
+  if [ "$deferred_351" -ne 1 ]; then
+    echo "FAIL: second 351 turn was never deferred into the active run before the latch release" >&2
+    cat "$MESSAGE_OPS_LOG" 2>/dev/null >&2
+    node -e '
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1], { readOnly: true });
+      console.error(JSON.stringify(db.prepare("SELECT event_id, status, attempts FROM channel_ingress_events").all()));
+      db.close();
+    ' "$OPENCLAW_STATE_DIR/state/openclaw.sqlite" >&2 || true
+    tail -n 60 "$GW351_LOG" >&2
+    exit 1
+  fi
+  sleep 2
+  if ! node - "$MESSAGE_OPS_LOG" <<'NODE'
+const fs = require("fs");
+const ops = fs.readFileSync(process.argv[2], "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+if (ops.some((op) => op.operation === "model-release")) process.exit(1);
+if (ops.some((op) => op.operation === "model-request" && /stage4b-351-b-/.test(op.marker ?? ""))) process.exit(1);
+NODE
+  then
+    echo "FAIL: latch was released or B started its own model turn during the settling interval" >&2
+    cat "$MESSAGE_OPS_LOG" >&2
+    exit 1
+  fi
+  echo "OK: second turn was deferred to the active run while latched: its placeholder was retired by the deferred-to-active-run path, no model call was made for it, its durable ingress event is still claimed, and the first event completed on adoption"
+
+  release_code="$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X POST "http://127.0.0.1:$MOCK_PORT/__stage4b/release-351")"
+  if [ "$release_code" != "204" ]; then
+    echo "FAIL: 351 model latch release -> HTTP $release_code" >&2
+    exit 1
+  fi
+
+  delivered_351=0
+  for _ in $(seq 1 120); do
+    if [ "$(count_351_replies "$MARKER_A")" -ge 1 ] && [ "$(count_351_replies "$MARKER_B")" -ge 1 ]; then delivered_351=1; break; fi
+    sleep 0.5
+  done
+  if [ "$delivered_351" -ne 1 ]; then
+    echo "FAIL: latched followup pair did not deliver both replies to mocked Cliq" >&2
+    cat "$MESSAGE_OPS_LOG" 2>/dev/null >&2
+    tail -n 80 "$GW351_LOG" >&2
+    exit 1
+  fi
+  sleep 2
+  sends_a="$(count_351_replies "$MARKER_A")"
+  sends_b="$(count_351_replies "$MARKER_B")"
+  turns_a="$(count_351_turns "$MARKER_A")"
+  turns_b="$(count_351_turns "$MARKER_B")"
+  if [ "$sends_a" != "1" ] || [ "$sends_b" != "1" ] || [ "$turns_a" != "1" ] || [ "$turns_b" != "1" ]; then
+    echo "FAIL: latched followup pair was not answered exactly once (replies a=$sends_a b=$sends_b, turns a=$turns_a b=$turns_b)" >&2
+    cat "$MESSAGE_OPS_LOG" >&2
+    exit 1
+  fi
+  echo "OK: both latched same-session replies delivered exactly once"
+
+  delete_351="$(node - "$MESSAGE_OPS_LOG" <<'NODE'
+const fs = require("fs");
+const ops = fs.readFileSync(process.argv[2], "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+const placeholders = new Set(ops.filter((op) => op.operation === "send" && op.to === "user-351"
+  && op.text === "\u{1F4AD} \u2026").map((op) => op.messageId));
+console.log(ops.filter((op) => op.operation === "delete" && op.chatId === "CT_351_dm"
+  && op.status === 400 && placeholders.has(op.messageId)).length);
+NODE
+  )"
+  if [ "$delete_351" -lt 1 ]; then
+    echo "FAIL: thinking placeholder delete refusal was never exercised" >&2
+    cat "$MESSAGE_OPS_LOG" >&2
+    exit 1
+  fi
+  closed_351="$(grep -Ec "$LOOP_ERRORS" "$GW351_LOG" || true)"
+  sleep 3
+  closed_again="$(grep -Ec "$LOOP_ERRORS" "$GW351_LOG" || true)"
+  if [ "$closed_351" -ne 0 ] || [ "$closed_again" -ne 0 ]; then
+    echo "FAIL: consumer-is-closed/mailbox loop after placeholder delete failure (before=$closed_351 after=$closed_again)" >&2
+    grep -E "$LOOP_ERRORS" "$GW351_LOG" | head -n 20 >&2
+    exit 1
+  fi
+  presentation_errors="$(grep -Ec "$PRESENTATION_ERRORS" "$GW351_LOG" || true)"
+  if [ "$presentation_errors" -ne 0 ]; then
+    echo "FAIL: queued presentation or placeholder cleanup errors after the latched pair ($presentation_errors)" >&2
+    grep -E "$PRESENTATION_ERRORS" "$GW351_LOG" | head -n 20 >&2
+    exit 1
+  fi
+  echo "OK: no consumer-is-closed/mailbox loop and no presentation cleanup errors (placeholder deletes refused: $delete_351)"
+
+  ack_351_c="$(curl -s -w "\n%{http_code}" --max-time 30 -X POST "$WEBHOOK_URL" \
+    -H "x-cliq-webhook-secret: smoke-webhook-secret" \
+    -H "content-type: application/json" --data "$DM_351_C")"
+  code="$(printf "%s" "$ack_351_c" | tail -n1)"
+  assert_status "351 third DM durable ack" 200 "$code"
+  third_351=0
+  for _ in $(seq 1 120); do
+    if [ "$(count_351_replies "$MARKER_C")" -ge 1 ]; then third_351=1; break; fi
+    sleep 0.5
+  done
+  sleep 2
+  sends_c="$(count_351_replies "$MARKER_C")"
+  turns_c="$(count_351_turns "$MARKER_C")"
+  if [ "$third_351" -ne 1 ] || [ "$sends_c" != "1" ] || [ "$turns_c" != "1" ]; then
+    echo "FAIL: post-latch message was not answered exactly once (delivered=$third_351 sends=$sends_c turns=$turns_c)" >&2
+    tail -n 60 "$GW351_LOG" >&2
+    exit 1
+  fi
+  closed_after_c="$(grep -Ec "$LOOP_ERRORS" "$GW351_LOG" || true)"
+  if [ "$closed_after_c" -ne 0 ]; then
+    echo "FAIL: consumer-is-closed/mailbox loop reappeared for the post-latch message" >&2
+    grep -E "$LOOP_ERRORS" "$GW351_LOG" | head -n 20 >&2
+    exit 1
+  fi
+  presentation_errors_c="$(grep -Ec "$PRESENTATION_ERRORS" "$GW351_LOG" || true)"
+  if [ "$presentation_errors_c" -ne 0 ]; then
+    echo "FAIL: queued presentation or placeholder cleanup errors after the post-latch message ($presentation_errors_c)" >&2
+    grep -E "$PRESENTATION_ERRORS" "$GW351_LOG" | head -n 20 >&2
+    exit 1
+  fi
+
+  settled_351=0
+  for _ in $(seq 1 60); do
+    if node - "$OPENCLAW_STATE_DIR/state/openclaw.sqlite" <<'NODE'
+const { DatabaseSync } = require("node:sqlite");
+let db;
+try {
+  db = new DatabaseSync(process.argv[2], { readOnly: true });
+  const rows = db.prepare(
+    "SELECT event_id, status, failed_reason FROM channel_ingress_events WHERE channel_id = 'cliq' AND (event_id LIKE '%351-a' OR event_id LIKE '%351-b' OR event_id LIKE '%351-c')",
+  ).all();
+  const settled = ["351-a", "351-b", "351-c"].every((suffix) => {
+    const row = rows.find((candidate) => candidate.event_id.endsWith(suffix));
+    return row?.status === "completed" && row.failed_reason == null;
+  });
+  if (!settled) process.exit(1);
+  const unsettled = db.prepare(
+    "SELECT COUNT(*) AS n FROM channel_ingress_events WHERE channel_id = 'cliq' AND status IN ('pending', 'claimed')",
+  ).get();
+  if (Number(unsettled?.n ?? 0) !== 0) process.exit(1);
+} catch {
+  process.exit(1);
+} finally {
+  db?.close();
+}
+NODE
+    then settled_351=1; break; fi
+    sleep 0.5
+  done
+  if [ "$settled_351" -ne 1 ]; then
+    echo "FAIL: durable queue did not settle every 351 event as completed with nothing left pending or claimed" >&2
+    node -e '
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1], { readOnly: true });
+      console.error(JSON.stringify(db.prepare("SELECT event_id, status, attempts, failed_reason FROM channel_ingress_events").all()));
+      db.close();
+    ' "$OPENCLAW_STATE_DIR/state/openclaw.sqlite" >&2 || true
+    tail -n 60 "$GW351_LOG" >&2
+    exit 1
+  fi
+  echo "OK: a later message on the same session was answered exactly once with no mailbox loop; every 351 event is completed in the durable queue with nothing pending or claimed"
+fi
+
+node -e '
+  const fs = require("fs");
+  const p = process.env.OPENCLAW_CONFIG_PATH;
+  const c = JSON.parse(fs.readFileSync(p, "utf8"));
+  delete c.channels.cliq.refreshToken;
+  delete c.channels.cliq.thinking;
+  delete c.channels.cliq.streaming;
+  delete c.channels.cliq.ackPolicy;
+  delete c.messages;
+  fs.writeFileSync(p, JSON.stringify(c, null, 2));
+'
+run_oc config validate
+restart_gateway "$GW_LOG"
+
+# Issue #262: an abrupt crash AFTER the durable ack and BEFORE turn
 # adoption, restart it against the same state, and prove exactly one
 # recovered turn and reply. Then replay the HTTP event and prove no second
 # turn. Only runtimes that actually expose the durable queue can prove it;
 # a trusted-gated runtime keeps the pre-queue fallback and is reported as
 # skipped rather than as a pass.
 if grep -q "durable ingress queue unavailable" "$GW_LOG"; then
+  if [ "$SMOKE_REQUIRES_DURABLE" = "1" ]; then
+    echo "FAIL: queue crash/restart proof ran on the pre-queue fallback path on $SMOKE_VERSION" >&2
+    tail -n 40 "$GW_LOG" >&2
+    exit 1
+  fi
   echo "SKIP: queue crash/restart proof needs a runtime exposing openChannelIngressQueue"
 else
-  echo "==> [11b/12] Proving queue recovery across a kill before adoption"
+  echo "==> [11b/12] Proving queue recovery across an abrupt crash before adoption"
   HOLD_FILE="$SMOKE_HOME/hold-dispatch"
   rm -f "$HOLD_FILE" "$HOLD_FILE.holding"
-  kill "$GATEWAY_PID" 2>/dev/null || true
-  wait "$GATEWAY_PID" 2>/dev/null || true
+  stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly before the crash stage" >&2; tail -n 30 "$GW_LOG" >&2; exit 1; }
   GATEWAY_PID=""
   GW_LOG="$SMOKE_HOME/gateway-recovery.log"
   OPENCLAW_CLIQ_TEST_HOLD_DISPATCH_FILE="$HOLD_FILE" \
@@ -947,10 +1354,10 @@ else
     exit 1
   fi
 
-  # Kill between ack and adoption, then restart against the same state with
-  # the latch released so the recovered claim can dispatch.
-  kill "$GATEWAY_PID" 2>/dev/null || true
-  wait "$GATEWAY_PID" 2>/dev/null || true
+  crash_pid "$GATEWAY_PID" || {
+    echo "FAIL: gateway did not die abruptly under SIGKILL; the crash proof is invalid" >&2
+    exit 1
+  }
   GATEWAY_PID=""
   : > "$HOLD_FILE"
   GW_LOG="$SMOKE_HOME/gateway-recovered.log"
@@ -960,8 +1367,13 @@ else
   GATEWAY_PID=$!
 
   recovered=0
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 240); do
     if grep -q "$RECOVERY_MARKER" "$SENDS_LOG" 2>/dev/null; then recovered=1; break; fi
+    if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then
+      echo "FAIL: recovered gateway exited before replaying the claimed event" >&2
+      tail -n 80 "$GW_LOG" >&2
+      exit 1
+    fi
     sleep 0.5
   done
   recovery_turns="$(grep -c "$RECOVERY_MARKER" "$MODEL_REQUESTS_LOG" 2>/dev/null || true)"
@@ -971,7 +1383,7 @@ else
     tail -n 80 "$GW_LOG" >&2
     exit 1
   fi
-  echo "OK: restart after ack and before adoption recovered exactly one turn and reply"
+  echo "OK: restart after an abrupt crash between ack and adoption recovered exactly one turn and reply"
 
   # Inspect Core's durable state (never the payload) to prove adoption wrote
   # a completed tombstone before replay. The database path is inside this
@@ -1009,9 +1421,9 @@ NODE
 fi
 
 echo "==> [12/12] Tearing down mock + gateway"
-if [ -n "$MOCK_PID" ]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
-if [ -n "$GATEWAY_PID" ]; then kill "$GATEWAY_PID" 2>/dev/null || true; wait "$GATEWAY_PID" 2>/dev/null || true; fi
+stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly" >&2; tail -n 30 "$GW_LOG" >&2; exit 1; }
 GATEWAY_PID=""
+stop_pid "$MOCK_PID" || { echo "FAIL: mock did not shut down cleanly" >&2; tail -n 30 "$MOCK_LOG" >&2; exit 1; }
 
 echo ""
 echo "SMOKE PASSED: plugin loads, registers the cliq channel, a real gateway"

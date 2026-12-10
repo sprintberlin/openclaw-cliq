@@ -371,3 +371,201 @@ describe("startThinkingAnimation (issue #86)", () => {
     );
   });
 });
+describe("startThinkingAnimation abort (issue #351)", () => {
+  const baseOpts = {
+    draft: { messageId: "m1", chatId: "chat-1" } as { messageId: string; chatId?: string },
+    to: "u1",
+    isDm: true,
+    mode: "dots" as const,
+    intervalMs: 1000,
+  };
+
+  it("returns null when the signal is already aborted (no timer, no listener)", () => {
+    const fake = makeFakeClient();
+    const sched = makeFakeScheduler();
+    const controller = new AbortController();
+    const addSpy = vi.spyOn(controller.signal, "addEventListener");
+    controller.abort();
+    const anim = startThinkingAnimation({
+      ...baseOpts,
+      client: fake,
+      signal: controller.signal,
+      scheduler: sched,
+    });
+    expect(anim).toBeNull();
+    expect(sched.setTimeout).not.toHaveBeenCalled();
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(sched.pending()).toBe(0);
+  });
+
+  it("aborting before the first tick stops scheduling (no edits, no pending timer)", async () => {
+    const fake = makeFakeClient();
+    const sched = makeFakeScheduler();
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    startThinkingAnimation({
+      ...baseOpts,
+      client: fake,
+      signal: controller.signal,
+      scheduler: sched,
+    });
+    expect(sched.pending()).toBe(1);
+    controller.abort();
+    expect(sched.clearTimeout).toHaveBeenCalled();
+    expect(sched.pending()).toBe(0);
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    sched.advance(1000);
+    sched.advance(1000);
+    await Promise.resolve();
+    expect(fake.edits).toHaveLength(0);
+    expect(sched.pending()).toBe(0);
+  });
+
+  it("aborting while a frame is scheduled cancels it (no further edits after abort)", async () => {
+    const fake = makeFakeClient();
+    const sched = makeFakeScheduler();
+    const controller = new AbortController();
+    startThinkingAnimation({
+      ...baseOpts,
+      client: fake,
+      signal: controller.signal,
+      scheduler: sched,
+    });
+    sched.advance(1000);
+    await vi.waitFor(() => expect(fake.edits).toHaveLength(1));
+    expect(sched.pending()).toBe(1);
+    const scheduledBeforeAbort = sched.setTimeout.mock.calls.length;
+    controller.abort();
+    expect(sched.pending()).toBe(0);
+    sched.advance(1000);
+    sched.advance(1000);
+    await Promise.resolve();
+    expect(fake.edits).toHaveLength(1);
+    expect(sched.setTimeout).toHaveBeenCalledTimes(scheduledBeforeAbort);
+    expect(sched.pending()).toBe(0);
+  });
+
+  it("aborting during the async chat-id lookup skips the edit and schedules nothing", async () => {
+    const sched = makeFakeScheduler();
+    const controller = new AbortController();
+    let releaseLookup: (() => void) | undefined;
+    const lookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    let lookupDone = false;
+    const editMessage = vi.fn(async () => ({ messageId: "m1", chatId: "CT_dev_team" }));
+    const resolveChannelChatId = vi.fn(async () => {
+      await lookupGate;
+      lookupDone = true;
+      return "CT_dev_team";
+    });
+    startThinkingAnimation({
+      client: { editMessage, resolveChannelChatId },
+      draft: { messageId: "m1" },
+      to: "dev-team",
+      isDm: false,
+      mode: "dots",
+      intervalMs: 1000,
+      signal: controller.signal,
+      scheduler: sched,
+    });
+    sched.advance(1000);
+    await vi.waitFor(() => expect(resolveChannelChatId).toHaveBeenCalledOnce());
+    expect(editMessage).not.toHaveBeenCalled();
+    controller.abort();
+    expect(sched.pending()).toBe(0);
+    releaseLookup?.();
+    await vi.waitFor(() => expect(lookupDone).toBe(true));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(editMessage).not.toHaveBeenCalled();
+    expect(sched.setTimeout).toHaveBeenCalledTimes(1);
+    expect(sched.pending()).toBe(0);
+  });
+
+  it("aborting during an in-flight frame edit: stop() still drains it and nothing is rescheduled", async () => {
+    const sched = makeFakeScheduler();
+    const controller = new AbortController();
+    let releaseEdit: (() => void) | undefined;
+    const editGate = new Promise<void>((resolve) => {
+      releaseEdit = resolve;
+    });
+    let editSettled = false;
+    const editMessage = vi.fn(async () => {
+      await editGate;
+      editSettled = true;
+      return { messageId: "m1", chatId: "chat-1" };
+    });
+    const anim = startThinkingAnimation({
+      client: { editMessage, resolveChannelChatId: vi.fn(async () => undefined) },
+      ...baseOpts,
+      signal: controller.signal,
+      scheduler: sched,
+    })!;
+    sched.advance(1000);
+    await vi.waitFor(() => expect(editMessage).toHaveBeenCalledOnce());
+    controller.abort();
+    let stopped = false;
+    const stop = anim.stop().then(() => {
+      stopped = true;
+    });
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    releaseEdit?.();
+    await stop;
+    expect(editSettled).toBe(true);
+    expect(editMessage).toHaveBeenCalledOnce();
+    sched.advance(1000);
+    sched.advance(1000);
+    await Promise.resolve();
+    expect(editMessage).toHaveBeenCalledOnce();
+    expect(sched.setTimeout).toHaveBeenCalledTimes(1);
+    expect(sched.pending()).toBe(0);
+  });
+
+  it("stop() detaches the abort listener so nothing leaks", async () => {
+    const fake = makeFakeClient();
+    const sched = makeFakeScheduler();
+    const controller = new AbortController();
+    const addSpy = vi.spyOn(controller.signal, "addEventListener");
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    const anim = startThinkingAnimation({
+      ...baseOpts,
+      client: fake,
+      signal: controller.signal,
+      scheduler: sched,
+    })!;
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    expect(addSpy).toHaveBeenCalledWith("abort", expect.any(Function), { once: true });
+    await anim.stop();
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    expect(removeSpy.mock.calls[0][1]).toBe(addSpy.mock.calls[0][1]);
+    await anim.stop();
+    expect(sched.pending()).toBe(0);
+    expect(fake.edits).toHaveLength(0);
+  });
+
+  it("detaches the abort listener when the animation stops on its own (max-duration cap)", async () => {
+    const fake = makeFakeClient();
+    const sched = makeFakeScheduler();
+    const controller = new AbortController();
+    const addSpy = vi.spyOn(controller.signal, "addEventListener");
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    startThinkingAnimation({
+      ...baseOpts,
+      client: fake,
+      signal: controller.signal,
+      scheduler: sched,
+      maxDurationMs: 2500,
+    });
+    sched.advance(1000);
+    await vi.waitFor(() => expect(fake.edits).toHaveLength(1));
+    sched.advance(1000);
+    await vi.waitFor(() => expect(fake.edits).toHaveLength(2));
+    sched.advance(1000);
+    expect(fake.edits).toHaveLength(2);
+    expect(sched.pending()).toBe(0);
+    expect(removeSpy).toHaveBeenCalledWith("abort", addSpy.mock.calls[0][1]);
+    expect(fake.chatIdResolves).toHaveLength(0);
+  });
+});

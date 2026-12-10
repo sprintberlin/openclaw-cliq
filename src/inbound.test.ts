@@ -33,6 +33,8 @@ import {
   dispatchCliqInbound,
   isCliqSessionConflictError,
   isCliqSilentDispatchResult,
+  cliqThinkingAbortSignal,
+  deliverCliqQueuedFollowupBatch,
   isCliqUnmentionedGroupTurn,
   isCliqExplicitBotMention,
   resolveCliqThinkingUnmentioned,
@@ -5293,6 +5295,303 @@ describe("dispatchCliqInbound — thinking placeholder cleanup on no reply", () 
       expect(client.edits).toHaveLength(0);
     },
   );
+
+  it("registers onQueuedFollowupReplyBatch so a deferred turn keeps its consumer (#351)", async () => {
+    const client = makeMockClient({ placeholderChatId: "chat-u1" });
+    const parsed = parseCliqWebhookPayload(dmPayload({ eventId: "deferred-callback" }));
+    const runtime = mockRuntimeNoReply();
+    let captured:
+      | { onQueuedFollowupReplyBatch?: (batch: unknown) => Promise<void> }
+      | undefined;
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        replyOptions?: {
+          onQueuedFollowupReplyBatch?: (batch: unknown) => Promise<void>;
+        };
+      };
+      captured = turn.replyOptions;
+      return {
+        admission: { kind: "dispatch" },
+        dispatched: true,
+        dispatchResult: {
+          queuedFinal: false,
+          deferredToActiveRun: "followup",
+          counts: { tool: 0, block: 0, final: 0 },
+        },
+      };
+    };
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        thinking: { mode: "placeholder", text: "⏳ …", animate: "off" },
+        refreshToken: "rt",
+        blockStreaming: false,
+      }),
+      parsed: parsed!,
+      client,
+    });
+
+    const callback = captured?.onQueuedFollowupReplyBatch as
+      | ((batch: unknown) => Promise<void>) & {
+          ownsCompletion?: (channel: string | undefined) => boolean;
+        };
+    expect(typeof callback).toBe("function");
+    expect(callback.ownsCompletion).toBeUndefined();
+    const sendsBefore = client.sends.length;
+    await callback({
+      kind: "queued-followup",
+      originatingChannel: "cliq",
+      payloads: [{ text: "floor reply" }],
+    });
+    await callback({
+      kind: "queued-followup",
+      originatingChannel: "cliq",
+      completion: { kind: "progress" },
+      payloads: [{ text: "still working" }, { text: "   " }],
+    });
+    await callback({
+      kind: "queued-followup",
+      originatingChannel: "cliq",
+      completion: { kind: "completed" },
+      payloads: [{ text: "deferred reply" }],
+    });
+    await callback({
+      kind: "queued-followup",
+      originatingChannel: "webchat",
+      payloads: [{ text: "other channel" }],
+    });
+    await callback({
+      kind: "queued-followup",
+      originatingChannel: "cliq",
+      completion: { kind: "failed", error: "model failed" },
+      payloads: [{ text: "rendered failure notice" }],
+    });
+    expect(client.sends.slice(sendsBefore).map((entry) => entry.text)).toEqual([
+      "floor reply",
+      "still working",
+      "deferred reply",
+      "rendered failure notice",
+    ]);
+    const sendsAfterRenderable = client.sends.length;
+    await callback({
+      kind: "queued-followup",
+      originatingChannel: "cliq",
+      completion: { kind: "completed" },
+      payloads: [],
+    });
+    await callback({
+      kind: "queued-followup",
+      originatingChannel: "cliq",
+      completion: { kind: "failed", error: "already routed" },
+      payloads: [{ text: "   " }],
+    });
+    expect(client.sends).toHaveLength(sendsAfterRenderable);
+    await expect(callback({
+      kind: "queued-followup",
+      originatingChannel: "cliq",
+      completion: { kind: "progress" },
+      payloads: [{ text: "progress failed" }],
+    })).resolves.toBeUndefined();
+  });
+
+  describe("deliverCliqQueuedFollowupBatch (#351)", () => {
+    const collect = () => {
+      const calls: { text?: string; final: boolean; kind: string }[] = [];
+      const deliver = async (
+        payload: { text?: string },
+        info: { kind: string; final: boolean },
+      ) => {
+        calls.push({ text: payload.text, final: info.final, kind: info.kind });
+      };
+      return { calls, deliver };
+    };
+
+    it("treats a batch without completion (2026.8.2 shape) as a single final reply", async () => {
+      const { calls, deliver } = collect();
+      await deliverCliqQueuedFollowupBatch(
+        { originatingChannel: "cliq", payloads: [{ text: "hi" }] },
+        deliver,
+      );
+      expect(calls).toEqual([{ text: "hi", final: true, kind: "final" }]);
+    });
+
+    it("maps progress to a non-final block and completed to final", async () => {
+      const { calls, deliver } = collect();
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "progress" }, payloads: [{ text: "a" }] },
+        deliver,
+      );
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "completed" }, payloads: [{ text: "b" }] },
+        deliver,
+      );
+      expect(calls).toEqual([
+        { text: "a", final: false, kind: "block" },
+        { text: "b", final: true, kind: "final" },
+      ]);
+    });
+
+    it("ignores other channels and empty payloads", async () => {
+      const { calls, deliver } = collect();
+      await deliverCliqQueuedFollowupBatch(
+        { originatingChannel: "webchat", payloads: [{ text: "x" }] },
+        deliver,
+      );
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "completed" }, payloads: [{ text: "  " }, {}] },
+        deliver,
+      );
+      expect(calls).toEqual([]);
+    });
+
+    it("delivers rendered failed and aborted payloads without inventing an empty notice", async () => {
+      const { calls, deliver } = collect();
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "failed" }, payloads: [{ text: "model failed" }] },
+        deliver,
+      );
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "aborted" }, payloads: [{ text: "run aborted" }] },
+        deliver,
+      );
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "failed" }, payloads: [] },
+        deliver,
+      );
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "aborted" }, payloads: [{ text: "   " }] },
+        deliver,
+      );
+      await deliverCliqQueuedFollowupBatch(
+        { completion: { kind: "completed" }, payloads: [] },
+        deliver,
+      );
+      expect(calls).toEqual([
+        { text: "model failed", final: true, kind: "final" },
+        { text: "run aborted", final: true, kind: "final" },
+      ]);
+    });
+  });
+
+  describe("cliqThinkingAbortSignal (#351)", () => {
+    it("returns undefined without any signal", () => {
+      expect(cliqThinkingAbortSignal(undefined, undefined)).toBeUndefined();
+    });
+
+    it("uses the single signal that is present", () => {
+      const accountSignal = new AbortController();
+      const claim = new AbortController();
+      expect(cliqThinkingAbortSignal(accountSignal.signal, undefined)).toBe(accountSignal.signal);
+      expect(cliqThinkingAbortSignal(undefined, claim.signal)).toBe(claim.signal);
+    });
+
+    it("aborts when either the account or the claim signal aborts", () => {
+      const accountFirst = new AbortController();
+      const claimFirst = new AbortController();
+      const viaAccount = cliqThinkingAbortSignal(accountFirst.signal, new AbortController().signal)!;
+      const viaClaim = cliqThinkingAbortSignal(new AbortController().signal, claimFirst.signal)!;
+      expect(viaAccount.aborted).toBe(false);
+      expect(viaClaim.aborted).toBe(false);
+      accountFirst.abort();
+      claimFirst.abort();
+      expect(viaAccount.aborted).toBe(true);
+      expect(viaClaim.aborted).toBe(true);
+    });
+  });
+
+  it("does not start the thinking animation when the account is already aborted (#351)", async () => {
+    const client = makeMockClient({ placeholderChatId: "chat-u1" });
+    const parsed = parseCliqWebhookPayload(dmPayload({ eventId: "aborted-account" }));
+    const runtime = mockRuntimeNoReply();
+    const accountSignal = new AbortController();
+    accountSignal.abort();
+    let sawSignal: AbortSignal | undefined;
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        replyOptions?: { turnAdoptionLifecycle?: { abortSignal?: AbortSignal } };
+      };
+      sawSignal = turn.replyOptions?.turnAdoptionLifecycle?.abortSignal;
+      return {
+        admission: { kind: "dispatch" },
+        dispatched: true,
+        dispatchResult: {
+          queuedFinal: false,
+          counts: { tool: 0, block: 0, final: 0 },
+        },
+      };
+    };
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        thinking: { mode: "placeholder", text: "⏳ …", animate: "dots" },
+        refreshToken: "rt",
+        blockStreaming: false,
+      }),
+      parsed: parsed!,
+      client,
+      accountAbortSignal: accountSignal.signal,
+    });
+    expect(sawSignal).toBeUndefined();
+    expect(client.edits.filter((entry) => entry.text !== "⚠️ Couldn't process that message.")).toHaveLength(0);
+  });
+
+  it("aborts a pending live-edit throttle timer when accountAbortSignal aborts (#351)", async () => {
+    const client = makeMockClient({ placeholderChatId: "chat-u1" });
+    const parsed = parseCliqWebhookPayload(dmPayload({ eventId: "abort-live-edit" }));
+    const runtime = mockRuntimeNoReply();
+    const accountSignal = new AbortController();
+    let deliverDurationMs = 0;
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        delivery: {
+          deliver: (payload: { text?: string }, info?: { kind?: string; final?: boolean }) => Promise<void>;
+        };
+      };
+      await turn.delivery.deliver({ text: "first block" }, { kind: "block", final: false });
+      const startedAt = Date.now();
+      const second = turn.delivery.deliver({ text: "second block" }, { kind: "block", final: false });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      accountSignal.abort();
+      await second;
+      deliverDurationMs = Date.now() - startedAt;
+      return {
+        admission: { kind: "dispatch" },
+        dispatched: true,
+        dispatchResult: {
+          queuedFinal: false,
+          counts: { tool: 0, block: 1, final: 0 },
+        },
+      };
+    };
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        thinking: { mode: "off", text: "⏳ …" },
+        refreshToken: "rt",
+        blockStreaming: true,
+        streamingMinEditIntervalMs: 5_000,
+      }),
+      parsed: parsed!,
+      client,
+      accountAbortSignal: accountSignal.signal,
+    });
+    expect(deliverDurationMs).toBeLessThan(1_000);
+    expect(client.sends).toHaveLength(1);
+    expect(client.edits).toHaveLength(0);
+  });
 
   it.each([false, null, "unexpected"])(
     "shows the failure notice for a non-deferred marker %s on a directed DM (#337)",

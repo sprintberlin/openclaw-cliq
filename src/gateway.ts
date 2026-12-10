@@ -64,27 +64,36 @@ export const cliqGatewayAdapter: ChannelGatewayAdapter<ResolvedCliqAccount> = {
       `[${accountId}] starting passive webhook transport (/cliq/webhook)`,
     );
     const ingress = getCliqIngressMonitorRegistry();
-    const ingressStart = await ingress.startAccount(accountId, {
+    let ingressStart = await ingress.startAccount(accountId, {
       abortSignal,
     });
-    if (ingressStart === "unavailable") {
-      // The registry already logged the one actionable diagnostic; keep
-      // the account running so an unauthorized/path install never crash
-      // loops — the webhook simply uses its pre-queue behaviour.
-      log?.warn?.(
-        `[${accountId}] durable ingress queue unavailable — webhook keeps the pre-queue behaviour (see the earlier [cliq] ingress diagnostic)`,
-      );
-    }
     await runPassiveAccountLifecycle({
       abortSignal,
       start: async () => {
-        statusSink(await buildReadyStatusPatch());
+        if (ingressStart === "blocked") {
+          log?.warn?.(
+            `[${accountId}] previous ingress monitor has not finished stopping — webhook answers 503 and the account is not reported ready until it settles, then the monitor restarts automatically`,
+          );
+          ingressStart = await ingress.awaitStart(accountId, abortSignal);
+        }
+        if (abortSignal.aborted || ingressStart === "superseded") return;
+        if (ingressStart === "unavailable") {
+          // The registry already logged the one actionable diagnostic; keep
+          // the account running so an unauthorized/path install never crash
+          // loops — the webhook simply uses its pre-queue behaviour.
+          log?.warn?.(
+            `[${accountId}] durable ingress queue unavailable — webhook keeps the pre-queue behaviour (see the earlier [cliq] ingress diagnostic)`,
+          );
+        }
+        const ready = await buildReadyStatusPatch();
+        if (ingress.canReportReady(accountId, abortSignal)) statusSink(ready);
       },
       onStop: async () => {
         // Stop + unregister the monitor the same way the account started
         // it, so stop/start cycles (config reload, health restart) never
         // leak a second monitor for the same account.
-        await ingress.stopAccount(accountId);
+        const applied = await ingress.stopAccount(accountId, { abortSignal });
+        if (!applied) return;
         // Report the stop that actually happened. Without this the last
         // published state stays "ready" after shutdown, which would be a
         // different flavor of the same lie this fix removes.

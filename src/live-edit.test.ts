@@ -3215,3 +3215,139 @@ describe("deletePlaceholderDraft with a real CliqClient (issue #352)", () => {
     expectQuiet(lines);
   });
 });
+
+describe("createLiveEditDeliver — abort signal cancels timers (#351)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("cancels the live-edit throttle timer on abort without sending an edit or fallback", async () => {
+    vi.useFakeTimers();
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 1_000,
+      signal: controller.signal,
+    });
+    await deliver({ text: "hello" });
+    expect(fake.sends).toHaveLength(1);
+    const pending = deliver({ text: "world" });
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+    controller.abort();
+    await pending;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fake.edits).toHaveLength(0);
+    expect(fake.sends).toHaveLength(1);
+    expect(fake.deletes).toHaveLength(0);
+    expect(getLiveEditDeliverStats(deliver)?.editFailures).toBe(0);
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+  });
+
+  it("cancels the 429 rate-limit backoff timer on abort without retrying or falling back", async () => {
+    vi.useFakeTimers();
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    fake.editMessage = vi.fn(async (o) => {
+      fake.edits.push(o);
+      const err = new Error("cliq: send failed [transient] status=429");
+      (err as { status?: number }).status = 429;
+      (err as { retryAfterMs?: number }).retryAfterMs = 5_000;
+      throw err;
+    });
+    const controller = new AbortController();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      signal: controller.signal,
+    });
+    await deliver({ text: "hello" });
+    const pending = deliver({ text: "world" });
+    await vi.waitFor(() => expect(fake.edits).toHaveLength(1));
+    expect(vi.getTimerCount()).toBe(1);
+    controller.abort();
+    await pending;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fake.edits).toHaveLength(1);
+    expect(fake.sends).toHaveLength(1);
+    expect(fake.deletes).toHaveLength(0);
+    expect(getLiveEditDeliverStats(deliver)?.editFailures).toBe(0);
+  });
+
+  it("clears the throttle timer immediately when woken by a final block", async () => {
+    vi.useFakeTimers();
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const controller = new AbortController();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 1_000,
+      signal: controller.signal,
+    });
+    await deliver({ text: "hello" });
+    const preview = deliver({ text: "world" });
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+    await Promise.all([preview, deliver({ text: "done" }, { final: true })]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fake.edits).toHaveLength(1);
+    expect(fake.edits[0].text).toBe("hello\n\nworld\n\ndone");
+  });
+
+  it("skips new sends and edits when already aborted before delivery", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const controller = new AbortController();
+    controller.abort();
+    const live = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 1_000,
+      signal: controller.signal,
+    });
+    const legacy = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: false,
+      signal: controller.signal,
+    });
+    await live({ text: "ignored" });
+    await legacy({ text: "ignored" });
+    expect(fake.sends).toHaveLength(0);
+    expect(fake.edits).toHaveLength(0);
+  });
+
+  it("cancels a throttled progress draft edit on abort without marking it failed", async () => {
+    vi.useFakeTimers();
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const controller = new AbortController();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1" },
+      minEditIntervalMs: 1_000,
+      signal: controller.signal,
+    });
+    await deliver({ text: "step 1" }, { progress: true, flush: true, rendered: true });
+    expect(fake.edits).toHaveLength(1);
+    const second = deliver({ text: "step 2" }, { progress: true, rendered: true });
+    await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(1);
+    controller.abort();
+    await second;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fake.edits).toHaveLength(1);
+    expect(getLiveEditDeliverStats(deliver)?.editFailures).toBe(0);
+  });
+});
