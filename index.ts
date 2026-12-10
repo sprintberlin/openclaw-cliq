@@ -41,7 +41,9 @@ import {
 import {
   cliqDedupeSkipReason,
   formatCliqDeliveryFailure,
+  formatCliqHistoryReadFailure,
   formatCliqInboundSkip,
+  isCliqHistoryReadErrorKind,
 } from "./src/inbound-outcome.js";
 import { isCliqSelfMessage } from "./src/self-message.js";
 import { cliqSecurityAuditCollector } from "./src/security-audit.js";
@@ -365,9 +367,18 @@ export default defineChannelPluginEntry({
           cfg: api.config as OpenClawConfig,
           account: liveAccount,
           parsed: raw.parsed,
-            onError: (err, info) => {
-              api.logger.error?.(formatCliqDeliveryFailure(err, info));
-            },
+          onError: (err, info) => {
+            if (isCliqHistoryReadErrorKind(info.kind)) {
+              api.logger.warn?.(
+                formatCliqHistoryReadFailure(err, {
+                  kind: info.kind,
+                  chatType: raw.parsed.isGroup ? "group" : "dm",
+                }),
+              );
+              return;
+            }
+            api.logger.error?.(formatCliqDeliveryFailure(err, info));
+          },
           turnAdoptionLifecycle,
         });
         return { kind: "completed" } as const;
@@ -815,6 +826,15 @@ export default defineChannelPluginEntry({
         }
 
         const onInboundError = (err: unknown, info: { kind: string }) => {
+          if (isCliqHistoryReadErrorKind(info.kind)) {
+            api.logger.warn?.(
+              formatCliqHistoryReadFailure(err, {
+                kind: info.kind,
+                chatType: parsed.isGroup ? "group" : "dm",
+              }),
+            );
+            return;
+          }
           api.logger.error?.(formatCliqDeliveryFailure(err, info));
         };
 

@@ -1834,3 +1834,96 @@ describe("always-on group sender gates (issue #283)", () => {
     expect(lines).toHaveLength(0);
   });
 });
+
+describe("history read failure logging over /cliq/webhook (issue #339)", () => {
+  beforeEach(() => {
+    resetCliqDedupeForTest();
+    setCliqClientRegistry(null);
+  });
+
+  afterEach(() => {
+    setCliqClientRegistry(null);
+  });
+
+  it("logs a DM 400 operation_failed recovery miss at warn with status/code and chat=dm instead of delivery failed", async () => {
+    const dispatched: unknown[] = [];
+    const warns: string[] = [];
+    const errors: string[] = [];
+    const { webhook, api } = registerCliqPluginForTest({
+      logger: {
+        warn: (m: string) => warns.push(m),
+        error: (m: string) => errors.push(m),
+      },
+    });
+    api.config = createCliqTestConfig({
+      clientId: "id",
+      clientSecret: "secret",
+      botId: "bot",
+      botName: "openclaw-bot",
+      webhookSecret: "s3cr3t",
+      refreshToken: "rt-test-token",
+      replyContextRecovery: { enabled: true },
+      dmPolicy: "open",
+      allowFrom: ["*"],
+    });
+    api.runtime = createTestRuntimeChannel(async (...args: unknown[]) => {
+      dispatched.push(args);
+      return undefined;
+    });
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: URL | string | Request) => {
+        const url = new URL(input instanceof Request ? input.url : input.toString());
+        if (url.pathname === "/oauth/v2/token") {
+          return new Response(JSON.stringify({ access_token: "test-access-token", expires_in: 3600 }));
+        }
+        if (url.pathname.includes("/api/v2/chats/") && url.pathname.endsWith("/messages")) {
+          return new Response(
+            JSON.stringify({
+              code: "operation_failed",
+              message: "secret-provider-body CT_foreign_secret_dm",
+            }),
+            { status: 400 },
+          );
+        }
+        return new Response(JSON.stringify({ message_id: "m-out-1" }), { status: 200 });
+      }) as typeof fetch;
+
+      const res = createMockServerResponse();
+      await webhook.handler(
+        createMockIncomingRequest(
+          "POST",
+          {
+            handler: "message",
+            message: "private user reply text",
+            user: { id: "user-foreign", name: "Foreign User" },
+            chat: { id: "CT_foreign_secret_dm", type: "chat" },
+            eventId: "ev-339-dm-400",
+          },
+          { "x-cliq-webhook-secret": "s3cr3t" },
+        ),
+        res as unknown as any,
+      );
+
+      expect(res.statusCode).toBe(200);
+      expect(dispatched).toHaveLength(1);
+      expect(warns).toContain(
+        "[cliq] history read failed: kind=inbound-context-recovery chat=dm (CliqChatHistoryHttpError status=400 code=operation_failed)",
+      );
+      expect(errors.join("\n")).not.toContain("inbound-context-recovery");
+      expect(errors.join("\n")).not.toContain("delivery failed");
+      const allLogs = [...warns, ...errors].join("\n");
+      for (const secret of [
+        "CT_foreign_secret_dm",
+        "secret-provider-body",
+        "private user reply text",
+        "rt-test-token",
+        "test-access-token",
+      ]) {
+        expect(allLogs).not.toContain(secret);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

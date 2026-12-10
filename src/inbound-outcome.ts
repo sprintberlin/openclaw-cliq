@@ -103,9 +103,27 @@ export function formatCliqInboundSkip(info: CliqInboundSkipInfo): string {
 }
 
 export const CLIQ_DELIVERY_FAILURE_PREFIX = "[cliq] delivery failed";
+export const CLIQ_HISTORY_READ_FAILURE_PREFIX = "[cliq] history read failed";
+
+const CLIQ_HISTORY_READ_ERROR_KINDS: ReadonlySet<string> = new Set([
+  "inbound-context-recovery",
+  "reply-to-fetch",
+  "inbound-forward-fetch",
+  "inbound-media-fileid-fetch",
+  "inbound-catchup-history-fetch",
+]);
 
 export interface CliqDeliveryErrorInfo {
   kind: string;
+}
+
+export interface CliqHistoryReadErrorInfo {
+  kind: string;
+  chatType?: "dm" | "group";
+}
+
+export function isCliqHistoryReadErrorKind(kind: string): boolean {
+  return CLIQ_HISTORY_READ_ERROR_KINDS.has(kind);
 }
 
 function flattenKind(kind: string): string {
@@ -115,6 +133,11 @@ function flattenKind(kind: string): string {
 
 export function formatCliqDeliveryFailure(err: unknown, info: CliqDeliveryErrorInfo): string {
   return `${CLIQ_DELIVERY_FAILURE_PREFIX}: kind=${flattenKind(info.kind)} (${formatCliqDeliveryErrorForLog(err)})`;
+}
+
+export function formatCliqHistoryReadFailure(err: unknown, info: CliqHistoryReadErrorInfo): string {
+  const chatPart = info.chatType === "dm" || info.chatType === "group" ? ` chat=${info.chatType}` : "";
+  return `${CLIQ_HISTORY_READ_FAILURE_PREFIX}: kind=${flattenKind(info.kind)}${chatPart} (${formatCliqDeliveryErrorForLog(err)})`;
 }
 
 /**
