@@ -91,8 +91,11 @@ MOCK_PID=""
 DM351_A_PID=""
 DM351_B_PID=""
 pid_alive() {
+  local stat
   kill -0 "$1" 2>/dev/null || return 1
-  [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != "Z" ]
+  stat="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  stat="${stat#"${stat%%[![:space:]]*}"}"
+  [ -n "$stat" ] && [ "${stat#Z}" = "$stat" ]
 }
 descendant_pids() {
   local child
@@ -111,8 +114,13 @@ any_alive() {
 wait_dead() {
   local deadline=$((SECONDS + $1))
   shift
-  while any_alive "$@" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
-  ! any_alive "$@"
+  while any_alive "$@"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep 0.1
+  done
+  return 0
 }
 stop_pid() {
   local pid="$1" grace="${2:-30}" forced=0 tree p
@@ -965,7 +973,16 @@ restart_gateway() {
       exit 1
     fi
     ready_code="$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 -X GET "$WEBHOOK_URL" 2>/dev/null || true)"
-    if [ "$ready_code" = "405" ]; then return 0; fi
+    if [ "$ready_code" = "405" ]; then
+      for _ in $(seq 1 30); do
+        if grep -Fq "starting passive webhook transport" "$log_file" 2>/dev/null; then
+          sleep 0.5
+          return 0
+        fi
+        sleep 0.25
+      done
+      return 0
+    fi
     sleep 0.5
   done
   echo "FAIL: gateway did not become ready. Log:" >&2
@@ -991,7 +1008,7 @@ run_oc config validate
 restart_gateway "$GW351_LOG"
 
 SMOKE_REQUIRES_DURABLE="$(node -e 'const m = process.argv[1].match(/OpenClaw (\d+)\.(\d+)\.(\d+)/); if (!m) process.exit(1); console.log(Number(m[1]) > 2026 || (Number(m[1]) === 2026 && (Number(m[2]) > 11 || (Number(m[2]) === 11 && Number(m[3]) >= 5))) ? "1" : "0")' "$SMOKE_VERSION")"
-if grep -q "durable ingress queue unavailable" "$GW351_LOG"; then
+if grep -q "durable ingress queue unavailable" "$GW351_LOG" "$GW_LOG" 2>/dev/null; then
   if [ "$SMOKE_REQUIRES_DURABLE" = "1" ]; then
     echo "FAIL: 351 durable stage ran on the pre-queue fallback path on $SMOKE_VERSION" >&2
     tail -n 40 "$GW351_LOG" >&2

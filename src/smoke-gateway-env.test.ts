@@ -156,6 +156,15 @@ describe("gateway smoke process helpers are bounded", () => {
     expect(run.stdout).toContain("children_alive=no");
   });
 
+  it("pid_alive treats an exiting/reaped process with empty ps stat as dead (no false SIGKILL)", () => {
+    const run = runHelpers(`
+      ps() { return 0; }
+      kill() { return 0; }
+      if pid_alive 999999; then echo alive; else echo dead; fi
+    `);
+    expect(run.stdout.trim()).toBe("dead");
+  });
+
   it("crash_pid refuses a process that already exited, so a dead gateway is not counted as a crash", () => {
     const run = runHelpers(`
       sleep 0.1 & pid=$!
