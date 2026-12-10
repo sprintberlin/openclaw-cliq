@@ -91,6 +91,7 @@ const SAFE_ERROR_NAMES = new Set([
   "AbortError",
   "TimeoutError",
   "CliqSendError",
+  "CliqChatHistoryHttpError",
 ]);
 const SAFE_CODE = /^[A-Z][A-Z0-9_]{1,63}$/;
 const SAFE_SYSCALLS = new Set([
@@ -114,6 +115,11 @@ const KNOWN_OAUTH_ERROR_CODES = new Set([
   "invalid_grant",
   "invalid_code",
   "invalid_scope",
+  "oauthtoken_scope_invalid",
+]);
+
+const KNOWN_HISTORY_ERROR_CODES = new Set([
+  "operation_failed",
   "oauthtoken_scope_invalid",
 ]);
 
@@ -170,7 +176,15 @@ function readOAuthDiagnostic(message: string): { code?: string; status?: string 
 
 function readSafeCode(node: object): string | undefined {
   const code = readStringSafely(node, "code");
-  return code !== undefined && SAFE_CODE.test(code) ? code : undefined;
+  if (code === undefined) return undefined;
+  if (SAFE_CODE.test(code)) return code;
+  if (
+    readStringSafely(node, "name") === "CliqChatHistoryHttpError" &&
+    KNOWN_HISTORY_ERROR_CODES.has(code)
+  ) {
+    return code;
+  }
+  return undefined;
 }
 
 function readSafeSyscall(node: object): string | undefined {

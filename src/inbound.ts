@@ -30,7 +30,11 @@ import {
   getLiveEditPlaceholderConsumed,
   getLiveEditProgressDraftActive,
 } from "./live-edit.js";
-import { formatCliqDeliveryFailure } from "./inbound-outcome.js";
+import {
+  formatCliqDeliveryFailure,
+  formatCliqHistoryReadFailure,
+  isCliqHistoryReadErrorKind,
+} from "./inbound-outcome.js";
 import { getCliqDefaultLogger } from "./logger.js";
 import { renderCliqProgressDraftText } from "./progress-render.js";
 import { startThinkingAnimation, type ThinkingAnimation } from "./thinking-animate.js";
@@ -59,6 +63,7 @@ import {
   resolveCliqReplyToContext,
   recoverCliqInboundContextFromHistory,
   mergeCliqReplyToContexts,
+  reportCliqHistoryReadError,
   formatCliqReplyToBlock,
   type CliqReplyToContext,
 } from "./inbound-quote.js";
@@ -1615,7 +1620,7 @@ export async function dispatchCliqInbound(params: {
       // Normalize both sides identically or the match silently fails.
       normalizeText: (text) => stripCliqMentions(text, account),
       enabled: true,
-      onError: (err, info) => onError?.(err, info),
+      onError,
     })
     : undefined;
   // A handler-provided parent id may be combined with a recovered parent
@@ -1626,7 +1631,7 @@ export async function dispatchCliqInbound(params: {
     client,
     chatId: parsed.chatId || undefined,
     canReadChatMessages: Boolean(account.refreshToken),
-    onError: (err, info) => onError?.(err, info),
+    onError,
   });
   const quoteBlock =
     replyTo && (replyTo.text || replyTo.senderName)
@@ -1662,7 +1667,7 @@ export async function dispatchCliqInbound(params: {
       messageId: /^(?:evt|syn):/.test(parsed.messageId) ? undefined : parsed.messageId,
       text: cleanText,
       canReadChatMessages: Boolean(account.refreshToken),
-      onError: (err, info) => onError?.(err, info),
+      onError: (err, info) => reportCliqHistoryReadError(err, info, onError),
     })
     : parsed.forward);
   const forwardBlock =
@@ -1717,7 +1722,7 @@ export async function dispatchCliqInbound(params: {
       client,
       chatId: parsed.chatId || undefined,
       canReadChatMessages: Boolean(account.refreshToken),
-      onError: (err, info) => onError?.(err, { kind: info.kind }),
+      onError: (err, info) => reportCliqHistoryReadError(err, info, onError),
     });
     const prepared = await prepareInboundMedia({
       attachments: resolvedAttachments,
@@ -2069,6 +2074,15 @@ export async function dispatchCliqInbound(params: {
   const handleOnError =
     onError ??
     ((err: unknown, info: { kind: string }) => {
+      if (isCliqHistoryReadErrorKind(info.kind)) {
+        console.warn(
+          formatCliqHistoryReadFailure(err, {
+            kind: info.kind,
+            chatType: parsed.isGroup ? "group" : "dm",
+          }),
+        );
+        return;
+      }
       console.error(formatCliqDeliveryFailure(err, info));
     });
   const reasoningLevel = (() => {

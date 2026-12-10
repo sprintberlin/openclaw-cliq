@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { CliqChatHistoryHttpError } from "./client.js";
+import { reportCliqHistoryReadError } from "./inbound-quote.js";
 import { CliqSendError } from "./send-retry.js";
 import {
   CLIQ_DELIVERY_FAILURE_PREFIX,
+  CLIQ_HISTORY_READ_FAILURE_PREFIX,
   CLIQ_INBOUND_SKIP_PREFIX,
   CLIQ_INBOUND_SKIP_REASONS,
   cliqDedupeSkipReason,
   formatCliqDeliveryFailure,
+  formatCliqHistoryReadFailure,
   formatCliqInboundSkip,
+  isCliqHistoryReadErrorKind,
 } from "./inbound-outcome.js";
 
 describe("inbound skip vocabulary (issue #232)", () => {
@@ -167,5 +172,69 @@ describe("delivery failure lines (issue #353)", () => {
     expect(line.split("\n")).toHaveLength(1);
     expect(line).toContain("kind=finalcliqforged");
     expect(line).not.toContain("send ok");
+  });
+});
+
+describe("history read failure lines (issue #339)", () => {
+  it("recognizes only non-fatal history-read error kinds", () => {
+    for (const kind of [
+      "inbound-context-recovery",
+      "reply-to-fetch",
+      "inbound-forward-fetch",
+      "inbound-media-fileid-fetch",
+      "inbound-catchup-history-fetch",
+    ]) {
+      expect(isCliqHistoryReadErrorKind(kind)).toBe(true);
+    }
+    for (const kind of ["final", "deliver", "thinking-placeholder", "welcome-greeting"]) {
+      expect(isCliqHistoryReadErrorKind(kind)).toBe(false);
+    }
+  });
+
+  it("keeps status, allowlisted code, and chat type without mislabeling as delivery failed", () => {
+    let reportedErr: unknown;
+    reportCliqHistoryReadError(
+      new CliqChatHistoryHttpError(400, "operation_failed"),
+      { kind: "inbound-context-recovery" },
+      (err) => {
+        reportedErr = err;
+      },
+    );
+    const line = formatCliqHistoryReadFailure(reportedErr, {
+      kind: "inbound-context-recovery",
+      chatType: "dm",
+    });
+    expect(line).toBe(
+      `${CLIQ_HISTORY_READ_FAILURE_PREFIX}: kind=inbound-context-recovery chat=dm (CliqChatHistoryHttpError status=400 code=operation_failed)`,
+    );
+    expect(line).not.toContain("delivery failed");
+  });
+
+  it("keeps oauthtoken_scope_invalid and drops arbitrary codes or secrets", () => {
+    const scopeLine = formatCliqHistoryReadFailure(
+      new CliqChatHistoryHttpError(401, "oauthtoken_scope_invalid"),
+      { kind: "reply-to-fetch", chatType: "group" },
+    );
+    expect(scopeLine).toBe(
+      `${CLIQ_HISTORY_READ_FAILURE_PREFIX}: kind=reply-to-fetch chat=group (CliqChatHistoryHttpError status=401 code=oauthtoken_scope_invalid)`,
+    );
+
+    const secretLine = formatCliqHistoryReadFailure(
+      new CliqChatHistoryHttpError(500, "secret_token_leaked"),
+      { kind: "inbound-context-recovery", chatType: "dm" },
+    );
+    expect(secretLine).toBe(
+      `${CLIQ_HISTORY_READ_FAILURE_PREFIX}: kind=inbound-context-recovery chat=dm (CliqChatHistoryHttpError status=500)`,
+    );
+    expect(secretLine).not.toContain("secret_token_leaked");
+
+    const plainLowercase = Object.assign(new Error("boom"), { code: "operation_failed" });
+    const plainLine = formatCliqHistoryReadFailure(plainLowercase, {
+      kind: "inbound-context-recovery",
+      chatType: "dm",
+    });
+    expect(plainLine).toBe(
+      `${CLIQ_HISTORY_READ_FAILURE_PREFIX}: kind=inbound-context-recovery chat=dm (Error)`,
+    );
   });
 });
