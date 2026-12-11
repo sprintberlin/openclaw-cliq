@@ -3350,4 +3350,42 @@ describe("createLiveEditDeliver — abort signal cancels timers (#351)", () => {
     expect(fake.edits).toHaveLength(1);
     expect(getLiveEditDeliverStats(deliver)?.editFailures).toBe(0);
   });
+
+  it("serializes an in-flight initial sendNew so overlapping progress and final delivers yield one message id (issue #363)", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    let releaseFirstSend: (() => void) | undefined;
+    const baseSend = fake.sendMessage;
+    fake.sendMessage = vi.fn(async (opts) => {
+      if (fake.sends.length === 0) {
+        await new Promise<void>((resolve) => {
+          releaseFirstSend = resolve;
+        });
+      }
+      return await baseSend(opts);
+    });
+
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+    });
+
+    const progress = deliver({ text: "Working on step 1" }, { progress: true, rendered: true });
+    await vi.waitFor(() => expect(releaseFirstSend).toBeDefined());
+
+    // Final arrives before the initial progress sendMessage has resolved.
+    const final = deliver({ text: "Short final" }, { kind: "final", final: true });
+    releaseFirstSend?.();
+    await Promise.all([progress, final]);
+
+    expect(fake.sends).toHaveLength(1);
+    expect(fake.edits).toHaveLength(1);
+    expect(fake.edits[0]).toEqual({
+      chatId: "chat-u1",
+      messageId: "m1",
+      text: "Short final",
+    });
+  });
 });

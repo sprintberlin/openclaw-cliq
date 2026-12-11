@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   buildCliqDedupeKey,
   beginCliqContentTurn,
+  beginCliqInFlightEventTurn,
   claimCliqMessage,
   commitCliqMessage,
   releaseCliqMessage,
@@ -441,5 +442,113 @@ describe("Deluge eventId handoff (issue #196)", () => {
     const c2 = await claimCliqMessage(replay!, account);
     expect(c2!.kind).toBe("duplicate");
     expect(c2!.key).toBe("cliq:default:mid:evt:same-delivery");
+  });
+});
+
+describe("beginCliqInFlightEventTurn (issue #363)", () => {
+  beforeEach(() => {
+    resetCliqDedupeForTest();
+  });
+
+  it("flags a concurrent Deluge retry with a fresh eventId and clears on finish", () => {
+    const first = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:151802-111", text: "Run check ISS210-FRANZI-20261211" }),
+      account,
+    );
+    expect(first).not.toBeNull();
+    expect(first!.duplicateOfInFlight).toBe(false);
+
+    const retry = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:151821-222", text: "Run check ISS210-FRANZI-20261211" }),
+      account,
+    );
+    expect(retry).not.toBeNull();
+    expect(retry!.duplicateOfInFlight).toBe(true);
+    expect(retry!.activeMessageId).toBe("evt:151802-111");
+
+    // Calling retry.finish() must not release the active first turn.
+    retry!.finish();
+    const stillActive = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:151825-333", text: "Run check ISS210-FRANZI-20261211" }),
+      account,
+    );
+    expect(stillActive!.duplicateOfInFlight).toBe(true);
+
+    // Releasing the first turn allows a deliberate sequential repeat.
+    first!.finish();
+    const sequential = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:151930-444", text: "Run check ISS210-FRANZI-20261211" }),
+      account,
+    );
+    expect(sequential!.duplicateOfInFlight).toBe(false);
+    sequential!.finish();
+  });
+
+  it("keeps distinct text, sender, chat, account, and attachment bytes independent", () => {
+    const base = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:a1", text: "same text" }),
+      account,
+    );
+    expect(base!.duplicateOfInFlight).toBe(false);
+
+    const diffText = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:a2", text: "other text" }),
+      account,
+    );
+    const diffSender = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:a3", text: "same text", senderId: "u2" }),
+      account,
+    );
+    const diffChat = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:a4", text: "same text", chatId: "CT_other" }),
+      account,
+    );
+    const diffAccount = beginCliqInFlightEventTurn(
+      parsed({ messageId: "evt:a5", text: "same text" }),
+      { accountId: "other-acct" },
+    );
+    const img1 = beginCliqInFlightEventTurn(
+      parsed({
+        messageId: "evt:img1",
+        text: "<media:image>",
+        attachments: [{ fileName: "shot.png", bytes: new Uint8Array([1, 2, 3]) }],
+      }),
+      account,
+    );
+    const img2 = beginCliqInFlightEventTurn(
+      parsed({
+        messageId: "evt:img2",
+        text: "<media:image>",
+        attachments: [{ fileName: "shot.png", bytes: new Uint8Array([4, 5, 6]) }],
+      }),
+      account,
+    );
+
+    expect(diffText!.duplicateOfInFlight).toBe(false);
+    expect(diffSender!.duplicateOfInFlight).toBe(false);
+    expect(diffChat!.duplicateOfInFlight).toBe(false);
+    expect(diffAccount!.duplicateOfInFlight).toBe(false);
+    expect(img1!.duplicateOfInFlight).toBe(false);
+    expect(img2!.duplicateOfInFlight).toBe(false);
+
+    base!.finish();
+    diffText!.finish();
+    diffSender!.finish();
+    diffChat!.finish();
+    diffAccount!.finish();
+    img1!.finish();
+    img2!.finish();
+  });
+
+  it("ignores native message ids, synthetic syn: ids, and textless empty events", () => {
+    expect(
+      beginCliqInFlightEventTurn(parsed({ messageId: "real-msg-1", text: "hi" }), account),
+    ).toBeNull();
+    expect(
+      beginCliqInFlightEventTurn(parsed({ messageId: "syn:abcdef", text: "hi" }), account),
+    ).toBeNull();
+    expect(
+      beginCliqInFlightEventTurn(parsed({ messageId: "evt:empty", text: "   ", attachments: [] }), account),
+    ).toBeNull();
   });
 });

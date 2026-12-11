@@ -31,6 +31,7 @@
  * replay-protection TTL.
  */
 
+import { createHash } from "node:crypto";
 import { createClaimableDedupe } from "openclaw/plugin-sdk/persistent-dedupe";
 import type { ClaimableDedupe } from "openclaw/plugin-sdk/persistent-dedupe";
 import type { ParsedCliqInbound } from "./inbound.js";
@@ -172,6 +173,130 @@ export function resetCliqDedupeForTest(): void {
   contentDedupe?.clearMemory();
   contentDedupe = null;
   contentTurnsInFlight.clear();
+  inFlightEventTurns.clear();
+}
+
+export interface CliqInFlightEventTurn {
+  duplicateOfInFlight: boolean;
+  activeMessageId: string;
+  finish: () => void;
+}
+
+const inFlightEventTurns = new Map<string, string>();
+
+function canonicalizeFormValues(values: Record<string, unknown>): string {
+  const sortedKeys = Object.keys(values).sort();
+  return JSON.stringify(
+    Object.fromEntries(sortedKeys.map((key) => [key, values[key]])),
+  );
+}
+
+function buildCliqInFlightEventKey(
+  parsed: ParsedCliqInbound,
+  account: { accountId: string | null },
+  options?: { cleanText?: string },
+): string | null {
+  if (!parsed.messageId.startsWith(CLIQ_EVENT_ID_PREFIX)) return null;
+  const sender = parsed.senderId?.trim() || "";
+  const conversation = (
+    parsed.isGroup
+      ? (parsed.channelUniqueName ?? parsed.channelId ?? parsed.chatId)
+      : parsed.chatId
+  )?.trim() || "";
+  if (!sender || !conversation) return null;
+
+  const text = (options?.cleanText ?? parsed.text ?? "").trim();
+  const attachmentParts = parsed.attachments.map((attachment) => {
+    const byteHash = attachment.bytes
+      ? createHash("sha256").update(attachment.bytes).digest("hex").slice(0, 16)
+      : "";
+    return [
+      attachment.fileId ?? "",
+      attachment.fileName ?? "",
+      attachment.downloadUrl ?? "",
+      attachment.mimeType ?? "",
+      byteHash,
+    ].join("\x1f");
+  });
+  const formPart = parsed.formValues
+    ? `${parsed.formName ?? ""}\x1f${canonicalizeFormValues(parsed.formValues)}`
+    : "";
+  const forwardPart = parsed.forward?.text?.trim() ?? "";
+  const replyToPart = parsed.replyTo?.messageId?.trim() ?? "";
+  const confirmPart = parsed.confirmAction ?? "";
+
+  if (
+    !text &&
+    attachmentParts.length === 0 &&
+    !formPart &&
+    !forwardPart &&
+    !replyToPart &&
+    !confirmPart
+  ) {
+    return null;
+  }
+
+  const fingerprint = createHash("sha256")
+    .update(
+      [
+        text,
+        attachmentParts.join("\x1e"),
+        formPart,
+        forwardPart,
+        replyToPart,
+        confirmPart,
+      ].join("\0"),
+    )
+    .digest("hex");
+  const ns = account.accountId ?? "default";
+  const kind = parsed.isGroup ? "group" : "dm";
+  return `cliq:${ns}:evt-inflight:${kind}:${conversation}:${sender}:${fingerprint}`;
+}
+
+/**
+ * Guard against a concurrent Deluge handler re-execution minting a second
+ * `evt:` id for the same inbound message while the original turn is still in
+ * flight (issue #363).
+ *
+ * Deluge's Message/Mention handlers have no native Cliq message id, so each
+ * execution mints a fresh `eventId` (`evt:...`). Under slow turns or a
+ * handler/proxy retry, Zoho can re-execute the handler ~19s later while turn 1
+ * is still running, bypassing `eventId`-keyed dedupe and causing a second
+ * placeholder (`textLen=4`) and second agent run.
+ *
+ * Strictly in-flight only: once turn 1 settles (success or error), `finish()`
+ * clears the slot so sequential identical messages (e.g. `/new` → `/new`,
+ * issues #196 / #204) remain independent turns. Native Cliq message ids are
+ * platform-unique and are never tracked here.
+ */
+export function beginCliqInFlightEventTurn(
+  parsed: ParsedCliqInbound,
+  account: { accountId: string | null },
+  options?: { cleanText?: string },
+): CliqInFlightEventTurn | null {
+  const key = buildCliqInFlightEventKey(parsed, account, options);
+  if (!key) return null;
+  const activeMessageId = inFlightEventTurns.get(key);
+  if (activeMessageId !== undefined) {
+    return {
+      duplicateOfInFlight: true,
+      activeMessageId,
+      finish: () => {},
+    };
+  }
+  inFlightEventTurns.set(key, parsed.messageId);
+  let finished = false;
+  return {
+    duplicateOfInFlight: false,
+    activeMessageId: parsed.messageId,
+    finish: () => {
+      if (finished) return;
+      finished = true;
+      if (inFlightEventTurns.get(key) === parsed.messageId) {
+        inFlightEventTurns.delete(key);
+      }
+    },
+  };
 }
 
 export interface CliqContentTurn {

@@ -7809,3 +7809,449 @@ describe("isCliqExplicitBotMention (issue #285)", () => {
     expect(isCliqExplicitBotMention(parsed, account())).toBe(true);
   });
 });
+
+describe("progress-mode single-message guarantee & in-flight Deluge retry (issue #363)", () => {
+  type RecordedOp =
+    | { op: "send"; messageId: string; text: string; textLen: number }
+    | { op: "edit"; messageId: string; chatId: string; text: string; textLen: number }
+    | { op: "delete"; messageId: string; chatId: string };
+
+  function makeProgressClient() {
+    let nextId = 0;
+    const ops: RecordedOp[] = [];
+    return {
+      ops,
+      sendMessage: vi.fn(async (opts: { to: string; text: string; isDm?: boolean }) => {
+        const messageId = `msg-${++nextId}`;
+        ops.push({ op: "send", messageId, text: opts.text, textLen: opts.text.length });
+        return { messageId, chatId: "CT_dm_chat-B1" };
+      }),
+      sendCard: vi.fn(async () => ({ messageId: `card-${++nextId}`, chatId: "CT_dm_chat-B1" })),
+      sendMediaMessage: vi.fn(async () => ({ messageId: `media-${++nextId}`, chatId: "CT_dm_chat-B1" })),
+      editMessage: vi.fn(async (opts: { chatId: string; messageId: string; text: string }) => {
+        ops.push({
+          op: "edit",
+          messageId: opts.messageId,
+          chatId: opts.chatId,
+          text: opts.text,
+          textLen: opts.text.length,
+        });
+        return { messageId: opts.messageId, chatId: opts.chatId };
+      }),
+      resolveChannelChatId: vi.fn(async (): Promise<string | undefined> => undefined),
+      listChatMessages: vi.fn(async () => []),
+      deleteMessage: vi.fn(async (opts: { chatId: string; messageId: string }) => {
+        ops.push({ op: "delete", messageId: opts.messageId, chatId: opts.chatId });
+        return true;
+      }),
+      downloadAttachment: vi.fn(async () => {
+        throw new Error("download attachment not mocked");
+      }),
+    };
+  }
+
+  type ProgressTurnHandle = {
+    replyOptions?: {
+      onToolStart?: (payload: { name?: string }) => Promise<unknown>;
+      onItemEvent?: (payload: { kind?: string; phase?: string; itemId?: string; progressText?: string }) => Promise<unknown>;
+      onPlanUpdate?: (payload: { phase: "update"; explanation?: string; steps?: Array<{ step: string; status: "in_progress" | "completed" }> }) => Promise<unknown>;
+    };
+    delivery: {
+      deliver: (
+        payload: { text?: string; mediaUrl?: string; mediaUrls?: string[]; channelData?: unknown },
+        info?: { kind?: string; final?: boolean },
+      ) => Promise<void>;
+    };
+  };
+
+  function makeProgressRuntime(
+    handler: (turn: ProgressTurnHandle, raw: ParsedCliqInbound) => Promise<unknown>,
+  ): CliqRuntime {
+    return {
+      channel: {
+        routing: {
+          resolveAgentRoute: () => ({
+            agentId: "agent-1",
+            sessionKey: "sess-1",
+            accountId: "default",
+          }),
+        },
+        session: {
+          resolveStorePath: () => "/tmp/store",
+          readSessionUpdatedAt: () => undefined,
+          recordInboundSession: () => undefined,
+        },
+        reply: {
+          resolveEnvelopeFormatOptions: () => ({}),
+          formatAgentEnvelope: (p: Record<string, unknown>) => String(p.body ?? ""),
+          finalizeInboundContext: (fields: Record<string, unknown>) => fields,
+          dispatchReplyWithBufferedBlockDispatcher: async () => undefined,
+        },
+        inbound: {
+          run: async (params) => {
+            const adapter = (params as unknown as {
+              raw: ParsedCliqInbound;
+              adapter: { resolveTurn: (...args: unknown[]) => unknown };
+            }).adapter;
+            const turn = adapter.resolveTurn({}, {}, {}) as ProgressTurnHandle;
+            return await handler(turn, (params as unknown as { raw: ParsedCliqInbound }).raw);
+          },
+        },
+        pairing: {
+          buildPairingReply: () => "",
+          upsertPairingRequest: async () => ({ code: "CODE", created: true }),
+        },
+      },
+    };
+  }
+
+  const progressAccount = () =>
+    account({
+      thinking: { mode: "placeholder", text: "💭 …", animate: "off" },
+      refreshToken: "rt",
+      blockStreaming: true,
+      streaming: { mode: "progress", progress: {} },
+      streamingMinEditIntervalMs: 0,
+    });
+
+  const cfg = { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never;
+
+  it("single DM turn in progress + placeholder mode uses exactly one message id across shrinking/growing progress edits to final", async () => {
+    const client = makeProgressClient();
+    const marker = "ISS210-FRANZI-20261211";
+    const finalAnswer = `Read-only check summary for ${marker}: ${"x".repeat(900)}`;
+    const parsed = parseCliqWebhookPayload(
+      dmPayload({
+        eventId: "20261211151802-111111111111",
+        message: `Run three read-only checks and end with ${marker}`,
+      }),
+    )!;
+
+    const runtime = makeProgressRuntime(async (turn) => {
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Checking package version and repository state",
+        steps: [{ step: "Read package.json", status: "in_progress" }],
+      });
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Checking package version, repository state, and open issues",
+        steps: [
+          { step: "Read package.json", status: "completed" },
+          { step: "Inspect issue #210", status: "in_progress" },
+        ],
+      });
+      await turn.replyOptions?.onItemEvent?.({
+        kind: "preamble",
+        phase: "end",
+        itemId: "pre-1",
+        progressText: "Summarizing results",
+      });
+      await turn.delivery.deliver({ text: finalAnswer }, { kind: "final", final: true });
+    });
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed,
+      client,
+    });
+
+    const sends = client.ops.filter((op) => op.op === "send");
+    const edits = client.ops.filter((op) => op.op === "edit");
+    expect(sends).toHaveLength(1);
+    expect(sends[0]?.text).toBe("💭 …");
+    expect(sends[0]?.textLen).toBe(4);
+    expect(edits.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(edits.map((e) => e.messageId))).toEqual(new Set(["msg-1"]));
+    expect(edits.at(-1)?.text).toBe(finalAnswer);
+    expect(edits.at(-1)?.text).toContain(marker);
+    expect(client.ops.filter((op) => op.op === "delete")).toHaveLength(0);
+  });
+
+  it("reproduces and suppresses an in-flight Deluge handler retry with a fresh eventId so one DM yields exactly one message id", async () => {
+    const client = makeProgressClient();
+    const marker = "ISS210-FRANZI-20261211";
+    const prompt = `Run three read-only checks and end with ${marker}`;
+    const finalA = `First turn final answer ${marker}: ${"a".repeat(920)}`;
+    const finalB = `Second turn duplicate answer ${marker}: ${"b".repeat(740)}`;
+
+    let releaseFirstTurn: (() => void) | undefined;
+    let firstTurnStartedResolve: (() => void) | undefined;
+    const firstTurnStarted = new Promise<void>((resolve) => {
+      firstTurnStartedResolve = resolve;
+    });
+
+    const dispatchedIds: string[] = [];
+    // Serialize the session lane just like OpenClaw Core does: if a second
+    // dispatch enters inbound.run while turn 1 is active, it queues behind
+    // turn 1 and runs after turn 1 completes (matching Franzi 15:18:02 -> 15:18:21 -> 15:19:09 -> 15:19:25).
+    let laneTail = Promise.resolve();
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      dispatchedIds.push(raw.messageId);
+      const isFirst = dispatchedIds.length === 1;
+      const runOnLane = laneTail.then(async () => {
+        if (isFirst) {
+          firstTurnStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseFirstTurn = resolve;
+          });
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            explanation: "Checking package version",
+            steps: [{ step: "Read package.json", status: "in_progress" }],
+          });
+          await turn.replyOptions?.onItemEvent?.({
+            kind: "preamble",
+            phase: "end",
+            itemId: "pre-a",
+            progressText: "Summarizing results",
+          });
+          await turn.delivery.deliver({ text: finalA }, { kind: "final", final: true });
+        } else {
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            explanation: "Rechecking status",
+            steps: [{ step: "Read package.json", status: "in_progress" }],
+          });
+          await turn.delivery.deliver({ text: finalB }, { kind: "final", final: true });
+        }
+      });
+      laneTail = runOnLane.catch(() => {});
+      await runOnLane;
+    });
+
+    const firstDelivery = parseCliqWebhookPayload(
+      dmPayload({ eventId: "20261211151802-111111111111", message: prompt }),
+    )!;
+    const retriedDelivery = parseCliqWebhookPayload(
+      dmPayload({ eventId: "20261211151821-222222222222", message: prompt }),
+    )!;
+
+    // 15:18:02: Turn 1 starts, posts placeholder A (textLen=4), enters inbound.run.
+    const firstPromise = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: firstDelivery,
+      client,
+    });
+    await firstTurnStarted;
+
+    // 15:18:21: Before Turn 1 finishes, Zoho retries the Deluge handler with a
+    // freshly minted eventId for the exact same DM.
+    const secondPromise = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: retriedDelivery,
+      client,
+    });
+
+    releaseFirstTurn?.();
+    await Promise.all([firstPromise, secondPromise]);
+
+    const sends = client.ops.filter((op) => op.op === "send");
+    const edits = client.ops.filter((op) => op.op === "edit");
+    expect(dispatchedIds).toEqual(["evt:20261211151802-111111111111"]);
+    expect(sends).toHaveLength(1);
+    expect(sends[0]?.messageId).toBe("msg-1");
+    expect(sends[0]?.textLen).toBe(4);
+    expect(new Set(edits.map((e) => e.messageId))).toEqual(new Set(["msg-1"]));
+    expect(edits.at(-1)?.text).toBe(finalA);
+  });
+
+  it("suppresses a fresh-eventId retry even before the first turn's placeholder send resolves", async () => {
+    const client = makeProgressClient();
+    let releasePlaceholderSend: (() => void) | undefined;
+    const baseSend = client.sendMessage;
+    client.sendMessage = vi.fn(async (opts) => {
+      if (client.ops.length === 0) {
+        await new Promise<void>((resolve) => {
+          releasePlaceholderSend = resolve;
+        });
+      }
+      return await baseSend(opts);
+    });
+
+    const dispatchedIds: string[] = [];
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      dispatchedIds.push(raw.messageId);
+      await turn.delivery.deliver({ text: "Final answer ISS210-FRANZI-20261211" }, { kind: "final", final: true });
+    });
+
+    const prompt = "Check repo status ISS210-FRANZI-20261211";
+    const first = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "evt-race-1", message: prompt }))!,
+      client,
+    });
+    await vi.waitFor(() => expect(releasePlaceholderSend).toBeDefined());
+
+    const second = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "evt-race-2", message: prompt }))!,
+      client,
+    });
+
+    releasePlaceholderSend?.();
+    await Promise.all([first, second]);
+
+    expect(dispatchedIds).toEqual(["evt:evt-race-1"]);
+    expect(client.ops.filter((op) => op.op === "send")).toHaveLength(1);
+    expect(client.ops.filter((op) => op.op === "edit").map((e) => e.messageId)).toEqual(["msg-1"]);
+  });
+
+  it("still allows sequential identical DMs with distinct eventIds after the first turn completes", async () => {
+    const client = makeProgressClient();
+    const dispatchedIds: string[] = [];
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      dispatchedIds.push(raw.messageId);
+      await turn.delivery.deliver({ text: `Reply for ${raw.messageId}` }, { kind: "final", final: true });
+    });
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "seq-1", message: "/new" }))!,
+      client,
+    });
+    await dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "seq-2", message: "/new" }))!,
+      client,
+    });
+
+    expect(dispatchedIds).toEqual(["evt:seq-1", "evt:seq-2"]);
+    expect(client.ops.filter((op) => op.op === "send")).toHaveLength(2);
+  });
+
+  it("does not suppress a genuine follow-up with different text while turn 1 is in flight", async () => {
+    const client = makeProgressClient();
+    let releaseFirst: (() => void) | undefined;
+    let firstStartedResolve: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstStartedResolve = resolve;
+    });
+    const dispatchedIds: string[] = [];
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      dispatchedIds.push(raw.messageId);
+      if (raw.messageId === "evt:turn-1") {
+        firstStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        await turn.delivery.deliver({ text: "Answer 1" }, { kind: "final", final: true });
+        return;
+      }
+      return {
+        admission: { kind: "dispatch" },
+        dispatched: true,
+        dispatchResult: {
+          queuedFinal: false,
+          deferredToActiveRun: "followup",
+          counts: { tool: 0, block: 0, final: 0 },
+        },
+      };
+    });
+
+    const p1 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "turn-1", message: "first question" }))!,
+      client,
+    });
+    await firstStarted;
+
+    const p2 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "turn-2", message: "different followup" }))!,
+      client,
+    });
+    await p2;
+    releaseFirst?.();
+    await p1;
+
+    expect(dispatchedIds).toEqual(["evt:turn-1", "evt:turn-2"]);
+  });
+
+  it("never suppresses an abort intent and releases the in-flight slot if turn 1 fails", async () => {
+    const client = makeProgressClient();
+    const dispatchedIds: string[] = [];
+    let failFirst = true;
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      dispatchedIds.push(raw.messageId);
+      if (failFirst && raw.messageId === "evt:fail-1") {
+        failFirst = false;
+        throw new Error("transient dispatch failure");
+      }
+      await turn.delivery.deliver({ text: `ok ${raw.messageId}` }, { kind: "final", final: true });
+    });
+
+    await expect(
+      dispatchCliqInbound({
+        runtime,
+        cfg,
+        account: progressAccount(),
+        parsed: parseCliqWebhookPayload(dmPayload({ eventId: "fail-1", message: "retryable task" }))!,
+        client,
+      }),
+    ).rejects.toThrow("transient dispatch failure");
+
+    // Slot was released in finally -> a fresh-eventId retry succeeds.
+    await dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "fail-2", message: "retryable task" }))!,
+      client,
+    });
+    expect(dispatchedIds).toEqual(["evt:fail-1", "evt:fail-2"]);
+
+    // Overlapping abort intents are never suppressed.
+    let releaseStop: (() => void) | undefined;
+    let stopStartedResolve: (() => void) | undefined;
+    const stopStarted = new Promise<void>((resolve) => {
+      stopStartedResolve = resolve;
+    });
+    const abortDispatched: string[] = [];
+    const abortRuntime = makeProgressRuntime(async (_turn, raw) => {
+      abortDispatched.push(raw.messageId);
+      if (raw.messageId === "evt:stop-1") {
+        stopStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseStop = resolve;
+        });
+      }
+    });
+    const s1 = dispatchCliqInbound({
+      runtime: abortRuntime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "stop-1", message: "/stop" }))!,
+      client,
+    });
+    await stopStarted;
+    const s2 = dispatchCliqInbound({
+      runtime: abortRuntime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "stop-2", message: "/stop" }))!,
+      client,
+    });
+    releaseStop?.();
+    await Promise.all([s1, s2]);
+    expect(abortDispatched).toEqual(["evt:stop-1", "evt:stop-2"]);
+  });
+});
