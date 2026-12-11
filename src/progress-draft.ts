@@ -9,6 +9,12 @@ import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
 import type { CliqStreamingMode } from "./client.js";
 
 type CompositorParams = Parameters<typeof createChannelProgressDraftCompositor>[0];
+type CompositorParamsCompat = CompositorParams & {
+  /** OpenClaw 2026.10.x: keep one public operation/task status when the rolling tool log is hidden by default. */
+  showWorkStatus?: boolean;
+  /** OpenClaw 2026.10.x: prefix rolling tool rows with Core's text glyphs when toolProgress is enabled. */
+  toolIcons?: boolean;
+};
 type Compositor = ReturnType<typeof createChannelProgressDraftCompositor>;
 type ToolStartPayload = Parameters<NonNullable<GetReplyOptions["onToolStart"]>>[0];
 type ItemEventPayload = Parameters<NonNullable<GetReplyOptions["onItemEvent"]>>[0];
@@ -87,11 +93,13 @@ export function createCliqProgressDraftController(
     !finalReplyStarted &&
     !finalReplyDelivered;
 
-  compositor = createChannelProgressDraftCompositor({
+  const compositorParams: CompositorParamsCompat = {
     entry: options.entry,
     mode: options.mode,
     active: progressActive,
     seed: options.seed,
+    showWorkStatus: true,
+    toolIcons: true,
     reasoningGate: options.reasoningVisible === true,
     reasoningLinePrefix: "🧠 ",
     commentaryLinePrefix: "💬 ",
@@ -103,7 +111,8 @@ export function createCliqProgressDraftController(
     deleteCurrent: options.deleteCurrent,
     setTimeoutFn: options.setTimeoutFn,
     clearTimeoutFn: options.clearTimeoutFn,
-  });
+  };
+  compositor = createChannelProgressDraftCompositor(compositorParams);
 
   const pushToolStart = async (payload: ToolStartPayload) =>
     canPushProgress() ? await compositor.pushToolEvent(payload) : false;
@@ -111,6 +120,14 @@ export function createCliqProgressDraftController(
   const pushItemEvent = async (payload: ItemEventPayload) => {
     if (!canPushProgress()) return false;
     if (payload.kind !== "preamble") return await compositor.pushItemEvent(payload);
+    // Match Core 2026.10.x `isCompleteAgentPreamble`: skip incomplete streaming
+    // preamble updates while preserving empty-text retraction and phase-less/end events.
+    if (
+      payload.progressText?.trim() &&
+      (payload.phase === "start" || payload.phase === "update")
+    ) {
+      return false;
+    }
     let rendered = await compositor.pushPreambleHeadline(payload.progressText, {
       itemId: payload.itemId,
     });
