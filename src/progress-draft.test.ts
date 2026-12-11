@@ -244,4 +244,75 @@ describe("createCliqProgressDraftController (issue #208)", () => {
     await controller.start();
     expect(updates.some((u) => /read/i.test(u.text))).toBe(true);
   });
+
+  it("ignores incomplete streaming preamble updates while applying end/phase-less preambles and retractions (#210)", async () => {
+    const { controller } = makeController();
+    const options = controller.buildReplyOptions();
+    await controller.start();
+
+    await options.onItemEvent?.({
+      kind: "preamble",
+      phase: "start",
+      itemId: "pre-stream",
+      progressText: "Partial start",
+    });
+    expect(controller.getSnapshot().statusHeadline).toBeUndefined();
+
+    await options.onItemEvent?.({
+      kind: "preamble",
+      phase: "update",
+      itemId: "pre-stream",
+      progressText: "Partial update",
+    });
+    expect(controller.getSnapshot().statusHeadline).toBeUndefined();
+
+    await options.onItemEvent?.({
+      kind: "preamble",
+      phase: "end",
+      itemId: "pre-stream",
+      progressText: "Completed preamble",
+    });
+    expect(controller.getSnapshot().statusHeadline).toBe("Completed preamble");
+
+    await options.onItemEvent?.({
+      kind: "preamble",
+      phase: "update",
+      itemId: "pre-stream",
+      progressText: "",
+    });
+    expect(controller.getSnapshot().statusHeadline).toBeUndefined();
+  });
+
+  it("enables Core showWorkStatus and toolIcons for OpenClaw 2026.10.x quiet progress defaults (#210)", async () => {
+    const observedParams: Array<Record<string, unknown>> = [];
+    vi.resetModules();
+    try {
+      vi.doMock("openclaw/plugin-sdk/channel-outbound", async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import("openclaw/plugin-sdk/channel-outbound")>();
+        return {
+          ...actual,
+          createChannelProgressDraftCompositor: (
+            params: Parameters<typeof actual.createChannelProgressDraftCompositor>[0],
+          ) => {
+            observedParams.push(params as unknown as Record<string, unknown>);
+            return actual.createChannelProgressDraftCompositor(params);
+          },
+        };
+      });
+      const mod = await import("./progress-draft.js");
+      mod.createCliqProgressDraftController({
+        mode: "progress",
+        entry: { streaming: { mode: "progress" } },
+        seed: "cliq:default:u1",
+        update: async () => true,
+      });
+      expect(observedParams).toHaveLength(1);
+      expect(observedParams[0]?.showWorkStatus).toBe(true);
+      expect(observedParams[0]?.toolIcons).toBe(true);
+    } finally {
+      vi.doUnmock("openclaw/plugin-sdk/channel-outbound");
+      vi.resetModules();
+    }
+  });
 });

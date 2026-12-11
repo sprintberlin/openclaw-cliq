@@ -48,13 +48,15 @@
 
 ## Phase 3 — OpenClaw Core progress drafts
 
-- **Complete the controlled progress-mode live acceptance runs (issue #210).** Run one harmless
-  read-only turn on Mara (`sprintcx/tier-1`) and one on Franzi (`sprintcx/tier-2`) with
-  `streaming.mode: "progress"`, and capture redacted evidence that progress edits precede any
-  final answer text, that the lines come from Core work events rather than model commentary,
-  that one message id carries placeholder → progress → final with no stale draft, and whether
-  the Cliq client actually redraws each edit (separate from HTTP 204 acceptance). Mara must stay
-  on Tier-1 afterwards. Needs the live hosts, so it stays a human step.
+- **Complete the remaining controlled progress-mode live acceptance runs (issue #210).** Run one
+  harmless read-only turn on Franzi (`sprintcx/tier-2`, external host `openclaw008`) with
+  `streaming.mode: "progress"`, and after the next Mara gateway restart re-verify one Mara
+  (`sprintcx/tier-1`) turn with the `showWorkStatus` update loaded so Core operation-status lines
+  are observed live without `streaming.progress.toolProgress: true`. Capture redacted evidence
+  that progress edits precede any final answer text, that one message id carries
+  placeholder → progress → final with no stale draft, and whether the Cliq client redraws each
+  edit (separate from HTTP 204 acceptance). Mara must stay on Tier-1 afterwards. Needs the live
+  hosts, so it stays a human step.
 ## Phase 4 — Programmatic Cliq via v3 CRUD
 
 v3 adds CRUD endpoints v2 never had (bots, slash commands, message actions, widgets, schedulers).
