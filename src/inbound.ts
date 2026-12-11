@@ -33,6 +33,7 @@ import {
 import {
   formatCliqDeliveryFailure,
   formatCliqHistoryReadFailure,
+  formatCliqInboundSkip,
   isCliqHistoryReadErrorKind,
 } from "./inbound-outcome.js";
 import { getCliqDefaultLogger } from "./logger.js";
@@ -40,7 +41,7 @@ import { renderCliqProgressDraftText } from "./progress-render.js";
 import { startThinkingAnimation, type ThinkingAnimation } from "./thinking-animate.js";
 import { createCliqProgressDraftController } from "./progress-draft.js";
 import { readInboundProcessedOutcome } from "./sdk-compat.js";
-import { beginCliqContentTurn } from "./dedupe.js";
+import { beginCliqContentTurn, beginCliqInFlightEventTurn } from "./dedupe.js";
 import {
   isSensitiveInbound,
   buildConfirmCardButtons,
@@ -1587,6 +1588,29 @@ export async function dispatchCliqInbound(params: {
     isGroup: parsed.isGroup,
   });
 
+  // Guard against a concurrent Deluge handler re-execution minting a fresh
+  // `evt:` id for the exact same message while turn 1 is still in flight
+  // (issue #363). Claimed synchronously before the first await so there is no
+  // race window before placeholder send or inbound.run; always released in the
+  // outer finally so sequential identical turns (#196/#204) stay independent.
+  const inFlightEventTurn =
+    !isAbort && parsed.confirmAction !== "cancel"
+      ? beginCliqInFlightEventTurn(parsed, account, { cleanText })
+      : null;
+  if (inFlightEventTurn?.duplicateOfInFlight) {
+    getCliqDefaultLogger()?.warn?.(
+      formatCliqInboundSkip({
+        reason: "inflight",
+        messageId: parsed.messageId,
+        senderId: parsed.senderId,
+        detail: "equivalent_event_inflight",
+      }),
+    );
+    return;
+  }
+
+  try {
+
   // Confirm gate — cancel short-circuit (Phase 3). When the inbound message
   // is a Cancel button click (sentinel posted by `invoke.bot`), post the
   // cancelled reply and return WITHOUT dispatching the agent. The user
@@ -2453,6 +2477,9 @@ export async function dispatchCliqInbound(params: {
     contentTurn?.finish();
     unobserveOutboundSends();
     await cleanupStrayPlaceholder(turnOutcome);
+  }
+  } finally {
+    inFlightEventTurn?.finish();
   }
 }
 

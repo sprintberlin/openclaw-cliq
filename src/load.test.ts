@@ -1926,4 +1926,81 @@ describe("history read failure logging over /cliq/webhook (issue #339)", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("suppresses a blocking-ack webhook retry with a fresh Deluge eventId while turn 1 is in flight (issue #363)", async () => {
+    let releaseFirstTurn: (() => void) | undefined;
+    let firstStartedResolve: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstStartedResolve = resolve;
+    });
+    const dispatchedIds: string[] = [];
+    const warns: string[] = [];
+    const { webhook } = registerCliqPluginForTest({
+      config: createCliqTestConfig({
+        clientId: "id",
+        clientSecret: "secret",
+        botId: "bot",
+        botName: "openclaw-bot",
+        webhookSecret: "s3cr3t",
+        dmPolicy: "open",
+        allowFrom: ["*"],
+        ackPolicy: "after_dispatch",
+      }),
+      logger: {
+        info: () => {},
+        warn: (msg: string) => warns.push(msg),
+        error: () => {},
+      },
+      runtime: createTestRuntimeChannel(async (...args: unknown[]) => {
+        const params = args[0] as { raw?: { messageId?: string } } | undefined;
+        if (params?.raw?.messageId) dispatchedIds.push(params.raw.messageId);
+        if (dispatchedIds.length === 1) {
+          firstStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseFirstTurn = resolve;
+          });
+        }
+        return undefined;
+      }),
+    });
+
+    const firstPayload = {
+      handler: "message",
+      message: "Run three checks ISS210-FRANZI-20261211",
+      eventId: "20261211151802-111111111111",
+      user: { id: "fake-user", name: "Test User" },
+      chat: { id: "CT_dm_363", type: "chat" },
+    };
+    const retryPayload = {
+      ...firstPayload,
+      eventId: "20261211151821-222222222222",
+    };
+
+    const res1 = createMockServerResponse();
+    const p1 = webhook.handler(
+      createMockIncomingRequest("POST", firstPayload, { "x-cliq-webhook-secret": "s3cr3t" }),
+      res1 as unknown as any,
+    );
+    await firstStarted;
+
+    const res2 = createMockServerResponse();
+    await webhook.handler(
+      createMockIncomingRequest("POST", retryPayload, { "x-cliq-webhook-secret": "s3cr3t" }),
+      res2 as unknown as any,
+    );
+    expect(res2.statusCode).toBe(200);
+
+    releaseFirstTurn?.();
+    await p1;
+
+    expect(res1.statusCode).toBe(200);
+    expect(dispatchedIds).toEqual(["evt:20261211151802-111111111111"]);
+    expect(
+      warns.some((line) =>
+        line.includes("[cliq] inbound skipped: inflight") &&
+        line.includes("evt:20261211151821-222222222222") &&
+        line.includes("equivalent_event_inflight"),
+      ),
+    ).toBe(true);
+  });
 });

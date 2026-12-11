@@ -343,6 +343,8 @@ export function createLiveEditDeliver(
    * `pendingDraftText` instead of starting a second PUT.
    */
   let editInFlight: Promise<EditOutcome> | null = null;
+  /** Serializes an initial sendNew so overlapping delivers without a placeholder cannot mint two drafts. */
+  let sendNewInFlight: Promise<void> | null = null;
   /** Newest rendered text waiting to be written after the in-flight PUT. */
   let pendingDraftText: string | undefined;
   let pendingDraftIsFinal = false;
@@ -476,8 +478,9 @@ export function createLiveEditDeliver(
   /** Send a fresh message and make it the current draft. */
   const sendNew = async (
     text: string,
-    sendOpts: { rendered?: boolean } = {},
+    sendOpts: { rendered?: boolean; progress?: boolean } = {},
   ): Promise<void> => {
+    const run = (async () => {
     const rich = sendOpts.rendered === true ? text : markdownToCliq(text);
     const chunks = chunkMessage(rich, limit);
     if (chunks.length === 1) {
@@ -511,6 +514,14 @@ export function createLiveEditDeliver(
       accumulated = text;
       appliedDraftText = chunks[0];
       lastEditAt = now();
+      if (sendOpts.progress === true) {
+        if (draftMessageId && draftChatId) {
+          progressDraftActive = true;
+          placeholderConsumed = true;
+        } else {
+          progressDraftDisabled = true;
+        }
+      }
       return;
     }
     // The block itself exceeds the message cap → deliver as separate
@@ -524,6 +535,13 @@ export function createLiveEditDeliver(
     draftChatId = undefined;
     accumulated = "";
     appliedDraftText = undefined;
+    })();
+    sendNewInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (sendNewInFlight === run) sendNewInFlight = null;
+    }
   };
 
   /**
@@ -966,6 +984,10 @@ export function createLiveEditDeliver(
       replyStarted = true;
       if (uneditableProgressInFlight) await uneditableProgressInFlight.catch(() => {});
     }
+    if (sendNewInFlight) {
+      await sendNewInFlight.catch(() => {});
+      if (signal?.aborted) return;
+    }
     const hadProgressDraft = progressDraftActive || progressDraftStale;
     const allowShrink = isProgress || hadProgressDraft;
     if (await deliverCard(payload)) return;
@@ -1032,13 +1054,7 @@ export function createLiveEditDeliver(
             return;
           }
         }
-        await sendNew(clipped, { rendered: true });
-        if (draftMessageId && draftChatId) {
-          progressDraftActive = true;
-          placeholderConsumed = true;
-        } else {
-          progressDraftDisabled = true;
-        }
+        await sendNew(clipped, { rendered: true, progress: true });
         return;
       }
       if (!draftChatId) {
