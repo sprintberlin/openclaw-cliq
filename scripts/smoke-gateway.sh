@@ -828,6 +828,43 @@ if grep -q "@openclaw-bot $GROUP_MARKER" "$MODEL_REQUESTS_LOG"; then
 fi
 echo "OK: valid group mention dispatched exactly once through channel target"
 
+# Issue #262 / #334: an identifiable textless Mention payload is now accepted
+# (not rejected 400), reaches the model with the explicit textless prompt hint,
+# delivers a reply, and deduplicates an exact replay.
+TEXTLESS_EVENT_ID="textless-smoke-$$"
+TEXTLESS_HINT="Cliq provided no readable message text"
+TEXTLESS_PAYLOAD_4B='{"handler":"mention","handlerSchema":"v6","message":"","user":{"id":"user-textless","name":"Textless Tester"},"chat":{"id":"CT_group_textless","type":"channel"},"channel":{"unique_name":"general"},"eventId":"'"$TEXTLESS_EVENT_ID"'"}'
+resp="$(curl -s -w "\n%{http_code}" --max-time 60 -X POST "$WEBHOOK_URL" \
+  -H "x-cliq-webhook-secret: smoke-webhook-secret" \
+  -H "content-type: application/json" --data "$TEXTLESS_PAYLOAD_4B")"
+code="$(printf "%s" "$resp" | tail -n1)"
+assert_status "identifiable textless mention" 200 "$code"
+textless_delivered=0
+for _ in $(seq 1 80); do
+  if grep -Fq "$TEXTLESS_HINT" "$SENDS_LOG" 2>/dev/null; then textless_delivered=1; break; fi
+  sleep 0.5
+done
+textless_turns="$(grep -Fc "$TEXTLESS_HINT" "$MODEL_REQUESTS_LOG" 2>/dev/null || true)"
+textless_sends="$(grep -Fc "$TEXTLESS_HINT" "$SENDS_LOG" 2>/dev/null || true)"
+if [ "$textless_delivered" -ne 1 ] || [ "$textless_turns" != "1" ] || [ "$textless_sends" != "1" ]; then
+  echo "FAIL: textless mention was not dispatched with fallback hint exactly once (delivered=$textless_delivered turns=$textless_turns sends=$textless_sends)" >&2
+  tail -n 60 "$GW_LOG" >&2
+  exit 1
+fi
+resp="$(curl -s -w "\n%{http_code}" --max-time 30 -X POST "$WEBHOOK_URL" \
+  -H "x-cliq-webhook-secret: smoke-webhook-secret" \
+  -H "content-type: application/json" --data "$TEXTLESS_PAYLOAD_4B")"
+code="$(printf "%s" "$resp" | tail -n1)"
+assert_status "duplicate textless mention replay" 200 "$code"
+sleep 1
+textless_turns="$(grep -Fc "$TEXTLESS_HINT" "$MODEL_REQUESTS_LOG" 2>/dev/null || true)"
+textless_sends="$(grep -Fc "$TEXTLESS_HINT" "$SENDS_LOG" 2>/dev/null || true)"
+if [ "$textless_turns" != "1" ] || [ "$textless_sends" != "1" ]; then
+  echo "FAIL: duplicate textless mention was not deduplicated (turns=$textless_turns sends=$textless_sends)" >&2
+  exit 1
+fi
+echo "OK: identifiable textless mention accepted with fallback hint and replay deduplicated"
+
 # A parent supplied by a handler must reach the actual model prompt, not just
 # the plugin's envelope or telemetry fields. Use only synthetic content.
 QUOTE_MARKER="stage4b-quote-$$"
