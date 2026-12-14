@@ -84,6 +84,7 @@ export HOME="$SMOKE_HOME"
 export OPENCLAW_STATE_DIR="$SMOKE_HOME/state"
 export OPENCLAW_CONFIG_PATH="$SMOKE_HOME/state/openclaw.json"
 unset OPENROUTER_API_KEY PERPLEXITY_API_KEY
+export OPENCLAW_SKIP_CRON=1
 PROFILE="ci-smoke"
 SMOKE_GATEWAY_TOKEN="smoke-gateway-token-0123456789abcdef"
 export SMOKE_GATEWAY_TOKEN
@@ -1087,10 +1088,17 @@ for secret in smoke-client-secret smoke-webhook-secret stub-key stub-refresh-tok
 done
 echo "OK: no configured secrets present in gateway or mock logs"
 
+stop_running_gateway() {
+  local log_file="${1:-$GW_LOG}"
+  if [ -n "$GATEWAY_PID" ]; then
+    stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly" >&2; [ -f "$log_file" ] && tail -n 30 "$log_file" >&2 || true; exit 1; }
+    GATEWAY_PID=""
+  fi
+}
+
 restart_gateway() {
   local log_file="$1"
-  stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly" >&2; tail -n 30 "$GW_LOG" >&2; exit 1; }
-  GATEWAY_PID=""
+  stop_running_gateway "$GW_LOG"
   "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
     --port "$PORT" --auth token --allow-unconfigured \
     < /dev/null > "$log_file" 2>&1 &
@@ -1121,6 +1129,7 @@ restart_gateway() {
 }
 
 echo "==> [11c/12] Issue #351: same-session followup while the first model reply is latched"
+stop_running_gateway "$GW_LOG"
 GW351_LOG="$SMOKE_HOME/gateway-351.log"
 node -e '
   const fs = require("fs");
@@ -1407,6 +1416,7 @@ NODE
   echo "OK: a later message on the same session was answered exactly once with no mailbox loop; every 351 event is completed in the durable queue with nothing pending or claimed"
 fi
 
+stop_running_gateway "$GW351_LOG"
 node -e '
   const fs = require("fs");
   const p = process.env.OPENCLAW_CONFIG_PATH;

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const ROOT = join(new URL(".", import.meta.url).pathname, "..");
@@ -283,5 +285,136 @@ describe("gateway smoke Stage 4 dispatch evidence (issue #371)", () => {
     expect(unauthSection).toMatch(/--log-level debug gateway run/);
     expect(unauthSection).toMatch(/if grep -Eq "\$DISPATCH_EVIDENCE" "\$GW_LOG"/);
     expect(unauthSection).toMatch(/missing webhookSecret request reached an agent lane/);
+  });
+});
+
+async function reserveLoopbackPort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close(() => reject(new Error("failed to reserve loopback port")));
+        return;
+      }
+      const { port } = address;
+      server.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+describe("stage4b-mock #351 followup echo under 2026.12.x prompt updates (issue #372)", () => {
+  it("skips trailing System prompt update user blocks so deferred 351-b turns record and echo their marker", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cliq-mock-372-"));
+    const port = await reserveLoopbackPort();
+    const sendsLog = join(dir, "sends.jsonl");
+    const modelLog = join(dir, "model-requests.jsonl");
+    const opsLog = join(dir, "message-ops.jsonl");
+    const child = spawn(
+      process.execPath,
+      [join(ROOT, "scripts/stage4b-mock.mjs"), String(port), sendsLog, modelLog, opsLog],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const deadline = Date.now() + 5_000;
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          err ? reject(err) : resolve();
+        };
+        child.once("error", (err) => finish(err));
+        child.once("exit", (code) =>
+          finish(new Error(`stage4b-mock exited early with code ${code}`)),
+        );
+        const poll = async () => {
+          while (!settled && Date.now() < deadline) {
+            try {
+              const res = await fetch(`http://127.0.0.1:${port}/`);
+              if (res.status === 404) {
+                finish();
+                return;
+              }
+            } catch {
+              // Mock not bound yet.
+            }
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          finish(new Error("stage4b-mock did not become ready within 5s"));
+        };
+        void poll();
+      });
+
+      const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "stub/echo",
+          messages: [
+            { role: "user", content: "[Mon 2026-12-14 20:41 GMT+1] stage4b-351-a-999" },
+            { role: "user", content: "OpenClaw runtime context:\n{\"chat_id\":\"cliq:user:user-351\"}" },
+            { role: "assistant", content: "stub-reply: [Mon 2026-12-14 20:41 GMT+1] stage4b-351-a-999" },
+            { role: "user", content: "[Mon 2026-12-14 20:41 GMT+1] stage4b-351-b-999" },
+            { role: "user", content: "OpenClaw runtime context:\n{\"chat_id\":\"cliq:user:user-351\"}" },
+            {
+              role: "user",
+              content:
+                "System prompt update. The sections below replace their earlier versions; everything else in the system prompt is unchanged.\n\n## Tooling",
+            },
+          ],
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+      const reply = body.choices?.[0]?.message?.content ?? "";
+      expect(reply).toContain("stub-reply:");
+      expect(reply).toContain("stage4b-351-b-999");
+      expect(reply).not.toContain("System prompt update.");
+
+      const ops = readFileSync(opsLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { operation?: string; marker?: string });
+      expect(ops).toContainEqual({ operation: "model-request", marker: "stage4b-351-b-999" });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGTERM");
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            resolve();
+          }, 2_000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("gateway smoke stops gateway before config rewrites and skips cron (issue #372)", () => {
+  it("disables cron/heartbeat-main background tasks in the smoke profile", () => {
+    expect(smoke).toMatch(/^export OPENCLAW_SKIP_CRON=1$/m);
+  });
+
+  it("stops the running gateway before rewriting openclaw.json in 11c and before 11b", () => {
+    const stage11c = section('echo "==> [11c/12]', 'SMOKE_REQUIRES_DURABLE=');
+    const stopIdx = stage11c.indexOf('stop_running_gateway "$GW_LOG"');
+    const writeIdx = stage11c.indexOf("fs.writeFileSync(p");
+    expect(stopIdx).toBeGreaterThanOrEqual(0);
+    expect(writeIdx).toBeGreaterThan(stopIdx);
+
+    const post11c = section("echo \"OK: a later message on the same session", "echo \"==> [11b/12]");
+    const postStopIdx = post11c.indexOf('stop_running_gateway "$GW351_LOG"');
+    const postWriteIdx = post11c.indexOf("fs.writeFileSync(p");
+    expect(postStopIdx).toBeGreaterThanOrEqual(0);
+    expect(postWriteIdx).toBeGreaterThan(postStopIdx);
   });
 });
