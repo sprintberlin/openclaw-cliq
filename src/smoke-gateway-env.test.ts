@@ -174,3 +174,24 @@ describe("gateway smoke process helpers are bounded", () => {
     expect(run.stdout).toContain("rc=1");
   });
 });
+
+describe("gateway smoke keeps JSON-producing CLI calls stdout-only (issue #368)", () => {
+  it("never merges stderr into a file that is later JSON.parse'd", () => {
+    const jsonFiles = [
+      "inspect.json",
+      "inspect-configured.json",
+      "route-check.json",
+      "route-check-absent.json",
+      "security-audit.json",
+    ];
+    for (const file of jsonFiles) {
+      expect(smoke).not.toMatch(new RegExp(`> "\\$[A-Z_]+/${file.replace(".", "\\.")}" 2>&1`));
+    }
+  });
+
+  it("captures stderr separately for the configured-gateway inspect", () => {
+    expect(smoke).toMatch(
+      /plugins inspect cliq --json --runtime > "\$SMOKE_HOME\/inspect-configured\.json" 2> "\$SMOKE_HOME\/inspect-configured\.err"/,
+    );
+  });
+});

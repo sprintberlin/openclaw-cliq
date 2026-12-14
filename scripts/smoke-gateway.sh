@@ -386,7 +386,7 @@ fi
 # dynamic command-module import, JSON stdout, and the exit code on both
 # supported OpenClaw versions.
 echo "==> [6b/12] Asserting the route check reports reality (issue #108)"
-run_oc plugins inspect cliq --json --runtime > "$SMOKE_HOME/inspect-configured.json" 2>&1
+run_oc plugins inspect cliq --json --runtime > "$SMOKE_HOME/inspect-configured.json" 2> "$SMOKE_HOME/inspect-configured.err"
 node -e '
   const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   const count = (d.plugin && d.plugin.httpRouteCount) ?? (d.plugin && d.plugin.httpRoutes) ?? 0;
