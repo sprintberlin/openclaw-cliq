@@ -20,12 +20,13 @@
 #          - valid group+mention-> 200 {"status":"received"}
 #          - wrong secret       -> 401
 #          - malformed body     -> 400
-#     8. Asserts the gateway log shows the inbound was routed to an agent
-#        session (`lane=session:agent:main:cliq:`) -- i.e. the real pipeline
-#        dispatched the turn, not just the HTTP route accepting the bytes.
-#        The agent turn + outbound Cliq OAuth fail (no model / no real Zoho
-#        credentials) -- those failures are expected and are themselves the
-#        evidence the dispatch path ran end-to-end.
+#     8. Asserts the gateway log shows the inbound was dispatched by Core
+#        (`lane=session:agent:main:cliq:` or `message dispatch completed: channel=cliq`)
+#        -- i.e. the real pipeline dispatched the turn, not just the HTTP route
+#        accepting the bytes. Stage 4 starts its gateway at `--log-level debug`
+#        because Core emits `message dispatch completed: channel=...` at debug
+#        for non-error outcomes (which 2026.12.11 produces when no model is
+#        configured); outbound Cliq OAuth still fails as expected.
 #
 #   Stage 4b (full agent round-trip with a stub model + mocked outbound):
 #     9.  Starts a local mock HTTP server standing in for accounts.zoho.eu
@@ -86,7 +87,7 @@ unset OPENROUTER_API_KEY PERPLEXITY_API_KEY
 PROFILE="ci-smoke"
 SMOKE_GATEWAY_TOKEN="smoke-gateway-token-0123456789abcdef"
 export SMOKE_GATEWAY_TOKEN
-DISPATCH_EVIDENCE='lane=session:agent:main:cliq:|message dispatch completed: channel=cliq|\[cliq\] delivery failed: kind=final'
+DISPATCH_EVIDENCE='lane=session:agent:main:cliq:|message dispatch completed: channel=cliq'
 LOOP_ERRORS='consumer is closed|mailbox execution failed'
 PRESENTATION_ERRORS='queued presentation cleanup failed|progress presentation failed after execution|followup queue: completion delivery failed|followup queue: terminal handling failed|delivery correlation cleanup failed|\[cliq\] delivery failed: kind=(queued-followup-reply|thinking-placeholder-cleanup|thinking-placeholder-cleanup-resolve)'
 GATEWAY_PID=""
@@ -357,7 +358,12 @@ node -e '
 PORT="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
 echo "==> [6/12] Starting foreground gateway on 127.0.0.1:$PORT"
 GW_LOG="$SMOKE_HOME/gateway.log"
-"${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
+# Stage 4 uses --log-level debug because OpenClaw Core emits
+# `message dispatch completed: channel=cliq` at debug for non-error outcomes
+# (observed on 2026.12.11, whereas 2026.8.2..2026.11.5 logged outcome=error).
+# Debug logging keeps both the positive step-8 dispatch check and the
+# missing-webhookSecret negative check below strict across all versions.
+"${OC[@]}" --profile "$PROFILE" --log-level debug gateway run \
   --port "$PORT" --auth token --allow-unconfigured \
   < /dev/null > "$GW_LOG" 2>&1 &
 GATEWAY_PID=$!
@@ -413,7 +419,7 @@ node -e '
   fs.writeFileSync(p, JSON.stringify(c, null, 2));
 '
 GW_LOG="$SMOKE_HOME/gateway-authenticated.log"
-"${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
+"${OC[@]}" --profile "$PROFILE" --log-level debug gateway run \
   --port "$PORT" --auth token --allow-unconfigured \
   < /dev/null > "$GW_LOG" 2>&1 &
 GATEWAY_PID=$!
@@ -609,8 +615,9 @@ assert_status "invalid payload" 400 "$code"
 
 echo "==> [8/12] Asserting the inbound was dispatched to an agent session"
 # The agent turn + outbound OAuth fail (no model / no real Zoho credentials),
-# but the inbound MUST have been routed to an agent lane. The gateway logs a
-# diagnostic with `lane=session:agent:main:cliq:` for the dispatched turn.
+# but Core MUST have dispatched the inbound (`lane=session:agent:main:cliq:` or
+# `message dispatch completed: channel=cliq`, visible via Stage 4's debug log
+# level regardless of whether Core classifies the turn as error or completed).
 # Give the async dispatch a moment to land in the log.
 for _ in $(seq 1 20); do
   if grep -Eq "$DISPATCH_EVIDENCE" "$GW_LOG" 2>/dev/null; then break; fi
