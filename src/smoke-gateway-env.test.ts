@@ -174,3 +174,86 @@ describe("gateway smoke process helpers are bounded", () => {
     expect(run.stdout).toContain("rc=1");
   });
 });
+
+describe("gateway smoke JSON CLI capture and runtime-inspect auth (issue #368)", () => {
+  it("keeps stdout and stderr separated for every plugins inspect --json invocation", () => {
+    expect(smoke).not.toMatch(/plugins inspect[^\n]*--json[^\n]*2>&1/);
+    const step3 = section('echo "==> [3/12]', 'echo "==> [4/12]');
+    const step6b = section('echo "==> [6b/12]', 'ROUTE_JSON=');
+    expect(step3).toMatch(/capture_cli_json .*run_oc plugins inspect cliq --json --runtime/s);
+    expect(step6b).toMatch(/capture_cli_json .*run_oc plugins inspect cliq --json --runtime/s);
+    expect(step6b).toMatch(/GatewayCredentialsRequiredError\|Gateway status unavailable/);
+    expect(step6b).toMatch(/gatewayRuntime/);
+  });
+
+  it("configures a synthetic gateway.auth token consistently across config, gateway run, and secret-leak checks", () => {
+    expect(smoke).toMatch(/SMOKE_GATEWAY_TOKEN=/);
+    expect(smoke).toMatch(/mode:\s*"token"/);
+    expect(smoke).not.toMatch(/gateway run[^\n]*--auth none/);
+    expect(smoke).toMatch(/for secret in[^\n]*"\$SMOKE_GATEWAY_TOKEN"/);
+  });
+
+  it("keeps stderr warnings out of JSON stdout and still parses valid JSON cleanly", () => {
+    const run = runHelpers(`
+      set -euo pipefail
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      fake_inspect() {
+        printf 'Warning: Gateway status unavailable: GatewayCredentialsRequiredError: gateway plugins.list requires credentials before opening a websocket\\n' >&2
+        printf '{"plugin":{"id":"cliq","status":"loaded","httpRoutes":0},"gatewayRuntime":null}\\n'
+      }
+      capture_cli_json "fake inspect" "$tmp/out.json" "$tmp/err.txt" fake_inspect
+      node -e '
+        const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+        if (d.plugin.id !== "cliq" || d.plugin.status !== "loaded") process.exit(1);
+        console.log("PARSED_OK:" + d.plugin.id + ":" + d.plugin.status);
+      ' "$tmp/out.json"
+      grep -Fq "GatewayCredentialsRequiredError" "$tmp/err.txt" && echo "STDERR_CAPTURED"
+      ! grep -Fq "GatewayCredentialsRequiredError" "$tmp/out.json" && echo "STDOUT_CLEAN"
+    `);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain("PARSED_OK:cliq:loaded");
+    expect(run.stdout).toContain("STDERR_CAPTURED");
+    expect(run.stdout).toContain("STDOUT_CLEAN");
+    expect(run.stderr).toContain("emitted stderr (kept separate from JSON stdout)");
+    expect(run.stderr).toContain("GatewayCredentialsRequiredError");
+  });
+
+  it("fails on non-zero exit status even when stdout contains valid JSON", () => {
+    const run = runHelpers(`
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      failing_inspect() {
+        printf 'auth failed\\n' >&2
+        printf '{"plugin":{"id":"cliq","status":"loaded"}}\\n'
+        return 7
+      }
+      capture_cli_json "failing inspect" "$tmp/out.json" "$tmp/err.txt" failing_inspect
+      echo "rc=$?"
+    `);
+    expect(run.stdout).toContain("rc=7");
+    expect(run.stderr).toContain("FAIL: failing inspect exited non-zero (exit 7)");
+    expect(run.stderr).toContain("auth failed");
+  });
+
+  it("fails when stdout is not a valid JSON object", () => {
+    const run = runHelpers(`
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      corrupt_inspect() {
+        printf 'Warning: leaked onto stdout\\n{"plugin":{"id":"cliq"}}\\n'
+      }
+      capture_cli_json "corrupt inspect" "$tmp/out.json" "$tmp/err.txt" corrupt_inspect
+      echo "rc=$?"
+    `);
+    expect(run.stdout).toContain("rc=1");
+    expect(run.stderr).toMatch(/SyntaxError|Unexpected token/);
+  });
+
+  it("ignores OpenClaw 2026.12+ internal runtime context and system prompt updates in stage4b-mock", () => {
+    const mock = readFileSync(join(ROOT, "scripts/stage4b-mock.mjs"), "utf8");
+    expect(mock).toContain('text.startsWith("OpenClaw runtime context")');
+    expect(mock).toContain('text.startsWith("OpenClaw runtime event.")');
+    expect(mock).toContain('text.startsWith("System prompt update.")');
+  });
+});
