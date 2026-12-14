@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { FULL_SCOPE_STRING } from "./capabilities.js";
 import { validateGeneratedCliqConfig } from "./config-validation.js";
 import {
@@ -1046,7 +1047,11 @@ describe("guided setup integration (issue #92)", () => {
   });
 
   it("reads the supported OpenClaw versions from the shared compat matrix", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../.github/openclaw-compat.json", import.meta.url), "utf8"),
+    ) as { supported: string[] };
     const versions = readSupportedOpenClawVersions();
-    expect(versions).toEqual(["2026.8.2", "2026.9.3", "2026.9.8", "2026.10.2", "2026.11.5"]);
+    expect(manifest.supported.length).toBeGreaterThan(0);
+    expect(versions).toEqual(manifest.supported);
   });
 });
