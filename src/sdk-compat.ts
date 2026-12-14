@@ -142,6 +142,174 @@ export type CliqDurableIngressProbeResult =
   | { available: true; installedVersion: string }
   | { available: false; installedVersion: string | null; reason: string };
 
+export const CLIQ_DURABLE_INGRESS_MIN_VERSION = "2026.8.2";
+
+export type ParsedOpenClawReleaseVersion = {
+  year: number;
+  month: number;
+  patch: number;
+  prerelease: readonly (number | string)[];
+};
+
+const OPENCLAW_CALVER_RE =
+  /^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+const OPENCLAW_LEGACY_DOT_BETA_RE =
+  /^[vV]?(\d+)\.(\d+)\.(\d+)\.(beta(?:\.[0-9A-Za-z-]+)*)$/;
+const PRERELEASE_IDENT_RE = /^[0-9A-Za-z-]+$/;
+const BUILD_IDENT_RE = /^[0-9A-Za-z-]+$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+
+function compareNumber(a: number, b: number): -1 | 0 | 1 {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Parse an OpenClaw calendar release version (`YYYY.M.D`, optional `-prerelease`
+ * or legacy `.beta[.N]` suffix, optional `+build` metadata).
+ *
+ * Returns `null` when the string does not match the release format.
+ */
+export function parseOpenClawReleaseVersion(
+  raw: string,
+): ParsedOpenClawReleaseVersion | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let withoutBuild = trimmed;
+  const plusIndex = trimmed.indexOf("+");
+  if (plusIndex !== -1) {
+    const buildMetadata = trimmed.slice(plusIndex + 1);
+    if (
+      !buildMetadata ||
+      !buildMetadata.split(".").every((part) => BUILD_IDENT_RE.test(part))
+    ) {
+      return null;
+    }
+    withoutBuild = trimmed.slice(0, plusIndex);
+  }
+
+  const match =
+    OPENCLAW_CALVER_RE.exec(withoutBuild) ??
+    OPENCLAW_LEGACY_DOT_BETA_RE.exec(withoutBuild);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const patch = Number(match[3]);
+  if (
+    !Number.isSafeInteger(year) ||
+    !Number.isSafeInteger(month) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return null;
+  }
+
+  const prereleaseRaw = match[4];
+  const prerelease: Array<number | string> = [];
+  if (prereleaseRaw !== undefined) {
+    for (const part of prereleaseRaw.split(".")) {
+      if (!PRERELEASE_IDENT_RE.test(part)) return null;
+      if (DIGITS_ONLY_RE.test(part)) {
+        const numeric = Number(part);
+        if (!Number.isSafeInteger(numeric)) return null;
+        prerelease.push(numeric);
+      } else {
+        prerelease.push(part);
+      }
+    }
+  }
+
+  return { year, month, patch, prerelease };
+}
+
+/**
+ * Deterministically compare two OpenClaw calendar release versions.
+ *
+ * Compares numeric `(year, month, patch)` first, then applies SemVer 2.0.0
+ * pre-release precedence (a pre-release sorts strictly before the matching
+ * stable release; numeric pre-release identifiers compare numerically;
+ * build metadata after `+` does not affect precedence).
+ *
+ * Returns `-1`, `0`, or `1`, or `null` when either version cannot be parsed.
+ */
+export function compareOpenClawReleaseVersions(
+  left: string,
+  right: string,
+): -1 | 0 | 1 | null {
+  const parsedLeft = parseOpenClawReleaseVersion(left);
+  const parsedRight = parseOpenClawReleaseVersion(right);
+  if (!parsedLeft || !parsedRight) return null;
+
+  const yearCmp = compareNumber(parsedLeft.year, parsedRight.year);
+  if (yearCmp !== 0) return yearCmp;
+  const monthCmp = compareNumber(parsedLeft.month, parsedRight.month);
+  if (monthCmp !== 0) return monthCmp;
+  const patchCmp = compareNumber(parsedLeft.patch, parsedRight.patch);
+  if (patchCmp !== 0) return patchCmp;
+
+  const leftPre = parsedLeft.prerelease;
+  const rightPre = parsedRight.prerelease;
+  if (leftPre.length === 0 && rightPre.length === 0) return 0;
+  // A stable release always sorts after a pre-release of the same calendar triple.
+  if (leftPre.length === 0) return 1;
+  if (rightPre.length === 0) return -1;
+
+  const sharedLength = Math.min(leftPre.length, rightPre.length);
+  for (let i = 0; i < sharedLength; i += 1) {
+    const a = leftPre[i];
+    const b = rightPre[i];
+    if (a === b) continue;
+    if (typeof a === "number" && typeof b === "number") {
+      return compareNumber(a, b);
+    }
+    // SemVer 2.0.0 §11.4.4: numeric identifiers always have lower precedence
+    // than non-numeric identifiers.
+    if (typeof a === "number") return -1;
+    if (typeof b === "number") return 1;
+    return a < b ? -1 : 1;
+  }
+
+  return compareNumber(leftPre.length, rightPre.length);
+}
+
+/**
+ * Evaluate whether a detected OpenClaw version proves the durable
+ * channel-ingress surface (`>= 2026.8.2`). Fails closed on missing or
+ * unparseable version strings and treats pre-releases of `2026.8.2` as older
+ * than the stable floor.
+ */
+export function evaluateCliqDurableIngressVersion(
+  installedVersion: string | null,
+): CliqDurableIngressProbeResult {
+  if (installedVersion === null) {
+    return {
+      available: false,
+      installedVersion: null,
+      reason:
+        "the installed OpenClaw version could not be determined, so the durable ingress surface cannot be proven",
+    };
+  }
+  const comparison = compareOpenClawReleaseVersions(
+    installedVersion,
+    CLIQ_DURABLE_INGRESS_MIN_VERSION,
+  );
+  if (comparison === null) {
+    return {
+      available: false,
+      installedVersion,
+      reason: `installed OpenClaw version "${installedVersion}" could not be parsed as a calendar release (>= ${CLIQ_DURABLE_INGRESS_MIN_VERSION}), so the durable ingress surface cannot be proven`,
+    };
+  }
+  if (comparison >= 0) {
+    return { available: true, installedVersion };
+  }
+  return {
+    available: false,
+    installedVersion,
+    reason: `installed OpenClaw ${installedVersion} predates the durable channel-ingress queue (>= ${CLIQ_DURABLE_INGRESS_MIN_VERSION}); after_receive_record degrades to the pre-queue path`,
+  };
+}
+
 let durableIngressResolution:
   | Promise<CliqDurableIngressProbeResult>
   | undefined;
@@ -169,25 +337,7 @@ async function loadDurableIngressProbe(): Promise<CliqDurableIngressProbeResult>
   } catch {
     installedVersion = null;
   }
-  if (installedVersion === null) {
-    return {
-      available: false,
-      installedVersion: null,
-      reason:
-        "the installed OpenClaw version could not be determined, so the durable ingress surface cannot be proven",
-    };
-  }
-  // The durable channel-ingress queue ships on every supported OpenClaw
-  // version (>= 2026.8.2). A lexicographic compare is safe for the
-  // zero-padded YYYY.M.D calendar versions OpenClaw publishes.
-  if (installedVersion >= "2026.8.2") {
-    return { available: true, installedVersion };
-  }
-  return {
-    available: false,
-    installedVersion,
-    reason: `installed OpenClaw ${installedVersion} predates the durable channel-ingress queue (>= 2026.8.2); after_receive_record degrades to the pre-queue path`,
-  };
+  return evaluateCliqDurableIngressVersion(installedVersion);
 }
 
 /**

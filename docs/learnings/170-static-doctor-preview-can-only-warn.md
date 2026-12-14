@@ -17,6 +17,9 @@ title: The static doctor preview can only warn — FAIL enforcement lives in the
   `openclaw/plugin-sdk/setup` subpath, exactly like setup's compat check — a
   direct `require.resolve("openclaw/package.json")` fails because the package's
   `exports` map does not expose `./package.json`) is the available signal for
-  whether `openChannelIngressQueue` exists. Never compare versions with `>`
-  on raw strings across major formats — a lexicographic compare is safe only
-  for the zero-padded `YYYY.M.D` calendar versions OpenClaw publishes.
+  whether `openChannelIngressQueue` exists. Never compare OpenClaw `YYYY.M.D`
+  calendar versions lexicographically: month and patch segments are not
+  zero-padded (e.g. `2026.8.10`, `2026.10.2`, `2026.12.11`), and pre-release
+  suffixes (e.g. `2026.8.2-beta.1`) sort after the stable string in plain
+  lexicographic order. Parse numeric `(year, month, patch)` plus pre-release
+  identifiers explicitly via `compareOpenClawReleaseVersions`.
