@@ -398,3 +398,23 @@ describe("stage4b-mock #351 followup echo under 2026.12.x prompt updates (issue 
     }
   });
 });
+
+describe("gateway smoke stops gateway before config rewrites and skips cron (issue #372)", () => {
+  it("disables cron/heartbeat-main background tasks in the smoke profile", () => {
+    expect(smoke).toMatch(/^export OPENCLAW_SKIP_CRON=1$/m);
+  });
+
+  it("stops the running gateway before rewriting openclaw.json in 11c and before 11b", () => {
+    const stage11c = section('echo "==> [11c/12]', 'SMOKE_REQUIRES_DURABLE=');
+    const stopIdx = stage11c.indexOf('stop_running_gateway "$GW_LOG"');
+    const writeIdx = stage11c.indexOf("fs.writeFileSync(p");
+    expect(stopIdx).toBeGreaterThanOrEqual(0);
+    expect(writeIdx).toBeGreaterThan(stopIdx);
+
+    const post11c = section("echo \"OK: a later message on the same session", "echo \"==> [11b/12]");
+    const postStopIdx = post11c.indexOf('stop_running_gateway "$GW351_LOG"');
+    const postWriteIdx = post11c.indexOf("fs.writeFileSync(p");
+    expect(postStopIdx).toBeGreaterThanOrEqual(0);
+    expect(postWriteIdx).toBeGreaterThan(postStopIdx);
+  });
+});
