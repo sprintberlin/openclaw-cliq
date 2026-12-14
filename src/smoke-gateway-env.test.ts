@@ -257,3 +257,31 @@ describe("gateway smoke JSON CLI capture and runtime-inspect auth (issue #368)",
     expect(mock).toContain('text.startsWith("System prompt update.")');
   });
 });
+
+describe("gateway smoke Stage 4 dispatch evidence (issue #371)", () => {
+  const stage4 = section('echo "==> [6/12]', 'echo "==> [9/12]');
+  const stage4bPlus = section('echo "==> [9/12]', 'echo "==> [12/12]');
+
+  it("asserts Core dispatch markers without falling back to plugin delivery failure lines", () => {
+    const pattern = /^DISPATCH_EVIDENCE='(.*)'$/m.exec(smoke)?.[1];
+    expect(pattern).toBeDefined();
+    expect(pattern).toContain("lane=session:agent:main:cliq:");
+    expect(pattern).toContain("message dispatch completed: channel=cliq");
+    expect(pattern).not.toContain("delivery failed");
+  });
+
+  it("runs only the Stage 4 gateways at --log-level debug and keeps Stage 4b+ at info", () => {
+    const stage4DebugLaunches = stage4.match(/--log-level debug gateway run/g) ?? [];
+    expect(stage4DebugLaunches).toHaveLength(2);
+    expect(stage4).not.toMatch(/--log-level info gateway run/);
+    expect(stage4bPlus).not.toMatch(/--log-level debug gateway run/);
+    expect(stage4bPlus).toMatch(/--log-level info gateway run/);
+  });
+
+  it("keeps the missing-webhookSecret negative dispatch assertion active under debug logging", () => {
+    const unauthSection = section('echo "==> [6/12]', "# Add the secret and restart");
+    expect(unauthSection).toMatch(/--log-level debug gateway run/);
+    expect(unauthSection).toMatch(/if grep -Eq "\$DISPATCH_EVIDENCE" "\$GW_LOG"/);
+    expect(unauthSection).toMatch(/missing webhookSecret request reached an agent lane/);
+  });
+});
