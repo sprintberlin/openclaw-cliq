@@ -13,7 +13,8 @@
 #     5. Writes a channels.cliq config (fake credentials + webhook secret +
 #        open DM policy) so the gateway loads the plugin in FULL registration
 #        mode and registers the `/cliq/webhook` HTTP route.
-#     6. Starts a foreground gateway on a free loopback port (--auth none).
+#     6. Starts a foreground gateway on a free loopback port (with a synthetic
+#        gateway.auth token so authenticated runtime inspection works too).
 #     7. POSTs canonical Deluge payloads and asserts:
 #          - valid DM           -> 200 {"status":"received"}
 #          - valid group+mention-> 200 {"status":"received"}
@@ -83,7 +84,9 @@ export OPENCLAW_STATE_DIR="$SMOKE_HOME/state"
 export OPENCLAW_CONFIG_PATH="$SMOKE_HOME/state/openclaw.json"
 unset OPENROUTER_API_KEY PERPLEXITY_API_KEY
 PROFILE="ci-smoke"
-DISPATCH_EVIDENCE='lane=session:agent:main:cliq:|message dispatch completed: channel=cliq'
+SMOKE_GATEWAY_TOKEN="smoke-gateway-token-0123456789abcdef"
+export SMOKE_GATEWAY_TOKEN
+DISPATCH_EVIDENCE='lane=session:agent:main:cliq:|message dispatch completed: channel=cliq|\[cliq\] delivery failed: kind=final'
 LOOP_ERRORS='consumer is closed|mailbox execution failed'
 PRESENTATION_ERRORS='queued presentation cleanup failed|progress presentation failed after execution|followup queue: completion delivery failed|followup queue: terminal handling failed|delivery correlation cleanup failed|\[cliq\] delivery failed: kind=(queued-followup-reply|thinking-placeholder-cleanup|thinking-placeholder-cleanup-resolve)'
 GATEWAY_PID=""
@@ -150,6 +153,44 @@ crash_pid() {
   wait_dead 10 $tree || return 1
   wait "$pid" 2>/dev/null || rc=$?
   [ "$rc" -eq 137 ]
+}
+capture_cli_json() {
+  local label="$1" out_file="$2" err_file="$3"
+  shift 3
+  local rc=0
+  "$@" > "$out_file" 2> "$err_file" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "FAIL: $label exited non-zero (exit $rc)" >&2
+    if [ -s "$out_file" ]; then
+      echo "--- $label stdout ---" >&2
+      cat "$out_file" >&2
+    fi
+    if [ -s "$err_file" ]; then
+      echo "--- $label stderr ---" >&2
+      cat "$err_file" >&2
+    fi
+    return "$rc"
+  fi
+  if [ -s "$err_file" ]; then
+    echo "NOTE: $label emitted stderr (kept separate from JSON stdout):" >&2
+    cat "$err_file" >&2
+  fi
+  if ! node -e '
+    const fs = require("fs");
+    const raw = fs.readFileSync(process.argv[1], "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      console.error(`FAIL: ${process.argv[2]} stdout is not a JSON object`);
+      process.exit(1);
+    }
+  ' "$out_file" "$label"; then
+    if [ -s "$err_file" ]; then
+      echo "--- $label stderr ---" >&2
+      cat "$err_file" >&2
+    fi
+    return 1
+  fi
+  return 0
 }
 cleanup() {
   stop_pid "$DM351_A_PID" 5 || true
@@ -222,11 +263,17 @@ fi
 
 echo "==> [3/12] Loading plugin runtime and asserting it registered"
 INSPECT_FILE="$SMOKE_HOME/inspect.json"
-run_oc plugins inspect cliq --json --runtime > "$INSPECT_FILE"
+INSPECT_ERR="$SMOKE_HOME/inspect.err"
+capture_cli_json "plugins inspect cliq --json --runtime (pre-gateway)" "$INSPECT_FILE" "$INSPECT_ERR" \
+  run_oc plugins inspect cliq --json --runtime
 head -c 500 "$INSPECT_FILE"; echo
 node -e '
   const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  const plugin = d.plugin || {};
+  const plugin = d.plugin && typeof d.plugin === "object" ? d.plugin : null;
+  if (!plugin || plugin.id !== "cliq") {
+    console.error("FAIL: inspect JSON missing plugin object for cliq");
+    process.exit(1);
+  }
   const caps = Array.isArray(d.capabilities) ? d.capabilities : [];
   const channelCap = caps.some(c => c && c.kind === "channel"
     && Array.isArray(c.ids) && c.ids.includes("cliq"));
@@ -271,6 +318,12 @@ node -e '
   const fs = require("fs");
   const p = process.env.OPENCLAW_CONFIG_PATH;
   const c = JSON.parse(fs.readFileSync(p, "utf8"));
+  c.gateway = Object.assign({}, c.gateway, {
+    auth: {
+      mode: "token",
+      token: process.env.SMOKE_GATEWAY_TOKEN
+    }
+  });
   c.channels = c.channels || {};
   c.channels.cliq = {
     clientId: "smoke-client-id",
@@ -288,7 +341,9 @@ run_oc config validate
 # is deliberately an assertion against the shipped CLI output, not a direct
 # collector invocation.
 AUDIT_JSON="$SMOKE_HOME/security-audit.json"
-run_oc security audit --json > "$AUDIT_JSON"
+AUDIT_ERR="$SMOKE_HOME/security-audit.err"
+capture_cli_json "security audit --json" "$AUDIT_JSON" "$AUDIT_ERR" \
+  run_oc security audit --json
 node -e '
   const report = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   const findings = Array.isArray(report.findings) ? report.findings : [];
@@ -303,7 +358,7 @@ PORT="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()
 echo "==> [6/12] Starting foreground gateway on 127.0.0.1:$PORT"
 GW_LOG="$SMOKE_HOME/gateway.log"
 "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
-  --port "$PORT" --auth none --allow-unconfigured \
+  --port "$PORT" --auth token --allow-unconfigured \
   < /dev/null > "$GW_LOG" 2>&1 &
 GATEWAY_PID=$!
 
@@ -359,7 +414,7 @@ node -e '
 '
 GW_LOG="$SMOKE_HOME/gateway-authenticated.log"
 "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
-  --port "$PORT" --auth none --allow-unconfigured \
+  --port "$PORT" --auth token --allow-unconfigured \
   < /dev/null > "$GW_LOG" 2>&1 &
 GATEWAY_PID=$!
 ready=0
@@ -386,12 +441,41 @@ fi
 # dynamic command-module import, JSON stdout, and the exit code on both
 # supported OpenClaw versions.
 echo "==> [6b/12] Asserting the route check reports reality (issue #108)"
-run_oc plugins inspect cliq --json --runtime > "$SMOKE_HOME/inspect-configured.json" 2>&1
+INSPECT_CONFIGURED_JSON="$SMOKE_HOME/inspect-configured.json"
+INSPECT_CONFIGURED_ERR="$SMOKE_HOME/inspect-configured.err"
+# Keep stdout and stderr strictly separated: OpenClaw 2026.12.8+ queries the
+# running gateway during `plugins inspect --runtime` and writes gateway status
+# warnings to stderr. Merging stderr into the JSON file corrupts JSON.parse.
+capture_cli_json "plugins inspect cliq --json --runtime (configured gateway)" \
+  "$INSPECT_CONFIGURED_JSON" "$INSPECT_CONFIGURED_ERR" \
+  run_oc plugins inspect cliq --json --runtime
+if grep -Eq 'GatewayCredentialsRequiredError|Gateway status unavailable' "$INSPECT_CONFIGURED_ERR" 2>/dev/null; then
+  echo "FAIL: plugins inspect --runtime could not authenticate to the running gateway despite configured gateway.auth token" >&2
+  cat "$INSPECT_CONFIGURED_ERR" >&2
+  exit 1
+fi
 node -e '
   const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  const count = (d.plugin && d.plugin.httpRouteCount) ?? (d.plugin && d.plugin.httpRoutes) ?? 0;
-  console.log(`inspect httpRoutes for a configured, route-serving gateway = ${count}`);
-' "$SMOKE_HOME/inspect-configured.json"
+  const plugin = d.plugin && typeof d.plugin === "object" ? d.plugin : null;
+  if (!plugin || plugin.id !== "cliq" || plugin.status !== "loaded") {
+    console.error("FAIL: configured inspect JSON unexpected plugin shape: " + JSON.stringify(d.plugin));
+    process.exit(1);
+  }
+  const count = plugin.httpRouteCount ?? plugin.httpRoutes ?? 0;
+  if (typeof count !== "number" || !Number.isFinite(count)) {
+    console.error("FAIL: configured inspect JSON unexpected httpRoutes count: " + JSON.stringify(count));
+    process.exit(1);
+  }
+  if ("gatewayRuntime" in d) {
+    if (!d.gatewayRuntime || typeof d.gatewayRuntime !== "object" || typeof d.gatewayRuntime.state !== "string") {
+      console.error("FAIL: configured inspect JSON reported unavailable gatewayRuntime: " + JSON.stringify(d.gatewayRuntime));
+      process.exit(1);
+    }
+    console.log(`OK: inspect httpRoutes for a configured, route-serving gateway = ${count} (gatewayRuntime.state=${d.gatewayRuntime.state})`);
+  } else {
+    console.log(`OK: inspect httpRoutes for a configured, route-serving gateway = ${count}`);
+  }
+' "$INSPECT_CONFIGURED_JSON"
 
 ROUTE_JSON="$SMOKE_HOME/route-check.json"
 # Capture stdout only: the host can emit unrelated operational warnings (for
@@ -629,7 +713,7 @@ run_oc config validate
 
 GW_LOG="$SMOKE_HOME/gateway-4b.log"
 "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
-  --port "$PORT" --auth none --allow-unconfigured \
+  --port "$PORT" --auth token --allow-unconfigured \
   < /dev/null > "$GW_LOG" 2>&1 &
 GATEWAY_PID=$!
 
@@ -755,7 +839,7 @@ if [ "$delivered" -ne 1 ]; then
   echo "--- mock log ---" >&2
   cat "$MOCK_LOG" >&2
   echo "--- mock sends log ---" >&2
-  cat "$SENDS_LOG" 2>/dev/null >&2
+  [ -f "$SENDS_LOG" ] && cat "$SENDS_LOG" >&2 || true
   echo "--- gateway-4b log (tail) ---" >&2
   tail -n 60 "$GW_LOG" >&2
   exit 1
@@ -941,7 +1025,9 @@ const textOf = (message) => typeof message?.content === "string" ? message.conte
 const matching = requests.filter((request) => {
   const users = (request.messages ?? []).filter((message) => message.role === "user"
     && !textOf(message).includes("<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>")
-    && !textOf(message).startsWith("OpenClaw runtime context"));
+    && !textOf(message).startsWith("OpenClaw runtime context")
+    && !textOf(message).startsWith("OpenClaw runtime event.")
+    && !textOf(message).startsWith("System prompt update."));
   return textOf(users.at(-1)).includes(marker);
 });
 try {
@@ -986,7 +1072,7 @@ probe_context_turn "group" "user-contextgroup-347" "CT_group_347" "$CONTEXT_GROU
 
 # Synthetic credentials are deliberately distinctive; neither gateway nor
 # mock logs may contain them. This also catches accidental OAuth query logging.
-for secret in smoke-client-secret smoke-webhook-secret stub-key stub-refresh-token; do
+for secret in smoke-client-secret smoke-webhook-secret stub-key stub-refresh-token "$SMOKE_GATEWAY_TOKEN"; do
   if grep -Fq "$secret" "$GW_LOG" "$MOCK_LOG" 2>/dev/null; then
     echo "FAIL: secret leaked into integration logs: $secret" >&2
     exit 1
@@ -999,7 +1085,7 @@ restart_gateway() {
   stop_pid "$GATEWAY_PID" || { echo "FAIL: gateway did not shut down cleanly" >&2; tail -n 30 "$GW_LOG" >&2; exit 1; }
   GATEWAY_PID=""
   "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
-    --port "$PORT" --auth none --allow-unconfigured \
+    --port "$PORT" --auth token --allow-unconfigured \
     < /dev/null > "$log_file" 2>&1 &
   GATEWAY_PID=$!
   local ready_code=""
@@ -1158,7 +1244,7 @@ NODE
   done
   if [ "$deferred_351" -ne 1 ]; then
     echo "FAIL: second 351 turn was never deferred into the active run before the latch release" >&2
-    cat "$MESSAGE_OPS_LOG" 2>/dev/null >&2
+    [ -f "$MESSAGE_OPS_LOG" ] && cat "$MESSAGE_OPS_LOG" >&2 || true
     node -e '
       const { DatabaseSync } = require("node:sqlite");
       const db = new DatabaseSync(process.argv[1], { readOnly: true });
@@ -1195,7 +1281,7 @@ NODE
   done
   if [ "$delivered_351" -ne 1 ]; then
     echo "FAIL: latched followup pair did not deliver both replies to mocked Cliq" >&2
-    cat "$MESSAGE_OPS_LOG" 2>/dev/null >&2
+    [ -f "$MESSAGE_OPS_LOG" ] && cat "$MESSAGE_OPS_LOG" >&2 || true
     tail -n 80 "$GW351_LOG" >&2
     exit 1
   fi
@@ -1350,7 +1436,7 @@ else
   GW_LOG="$SMOKE_HOME/gateway-recovery.log"
   OPENCLAW_CLIQ_TEST_HOLD_DISPATCH_FILE="$HOLD_FILE" \
     "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
-    --port "$PORT" --auth none --allow-unconfigured \
+    --port "$PORT" --auth token --allow-unconfigured \
     < /dev/null > "$GW_LOG" 2>&1 &
   GATEWAY_PID=$!
   ready=0
@@ -1399,7 +1485,7 @@ else
   : > "$HOLD_FILE"
   GW_LOG="$SMOKE_HOME/gateway-recovered.log"
   "${OC[@]}" --profile "$PROFILE" --log-level info gateway run \
-    --port "$PORT" --auth none --allow-unconfigured \
+    --port "$PORT" --auth token --allow-unconfigured \
     < /dev/null > "$GW_LOG" 2>&1 &
   GATEWAY_PID=$!
 
