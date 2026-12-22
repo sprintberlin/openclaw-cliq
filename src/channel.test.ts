@@ -1017,12 +1017,12 @@ describe("CliqClient.sendMessage v3 channel post (apiVersion==='v3')", () => {
         method: init?.method,
         body: init?.body as string,
       });
-      // v3 channel post returns 204 No response (no message id).
-      return new Response(JSON.stringify({ "Response Code": "204 No response" }), { status: 200 });
+      // Live v3 channel response with sync_message: 200 { message_id } (issue #379).
+      return new Response(JSON.stringify({ message_id: "1797929349257%2019812888713" }), { status: 200 });
     }) as typeof fetch;
     try {
       const result = await client.sendMessage({ to: "dev-team", isDm: false, text: "hello v3" });
-      expect(result.messageId).toBeUndefined();
+      expect(result.messageId).toBe("1797929349257 19812888713");
       expect(result.chatId).toBeUndefined();
     } finally {
       globalThis.fetch = original;
@@ -1035,8 +1035,8 @@ describe("CliqClient.sendMessage v3 channel post (apiVersion==='v3')", () => {
     expect(post).toBeDefined();
     expect(post!.url).toContain("/api/v3/channelsbyname/dev-team/messages");
     expect(post!.url).toContain("bot_unique_name=bot");
-    // The body is the v3 shape: { text } (no userids, no chatid).
-    expect(JSON.parse(post!.body!)).toEqual({ text: "hello v3" });
+    // The body is the v3 shape: { text, sync_message } (no userids, no chatid).
+    expect(JSON.parse(post!.body!)).toEqual({ text: "hello v3", sync_message: true });
   });
 
   it("defaults to v2 channel post when apiVersion is unset (no v3 path)", async () => {

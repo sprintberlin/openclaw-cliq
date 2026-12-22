@@ -2204,9 +2204,10 @@ export async function dispatchCliqInbound(params: {
           unmentionedPlaceholderAdmitted) &&
           Boolean(
             account.refreshToken &&
-            (parsed.isGroup
-              ? resolveCliqApiVersion(account.apiVersion, "channelPost") === "v2"
-              : resolveCliqApiVersion(account.apiVersion, "dmPost") === "v3"),
+            // Channel posts: v2 (id via history path) and v3 (`sync_message`
+            // returns the id, issue #379) both yield editable drafts.
+            (parsed.isGroup ||
+              resolveCliqApiVersion(account.apiVersion, "dmPost") === "v3"),
           ))),
     reasoningVisible: reasoningLevel === "stream",
     update: async (text, options) => {

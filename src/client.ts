@@ -2272,6 +2272,10 @@ export class CliqClient {
     } else if (useV3Channel) {
       url = `${this.apiBase}/api/v3/channelsbyname/${encodeURIComponent(opts.to)}/messages?bot_unique_name=${encodeURIComponent(this.botId)}`;
       // v3 body is { text, reply_to?, sync_message? } — no buttons (Message Cards).
+      // `sync_message: true` makes Zoho answer 200 `{ message_id }` instead of
+      // 204 without id (verified live, issue #379), so channel placeholders
+      // and progress drafts can be edited in place like in DMs.
+      payload.sync_message = true;
     } else {
       url = `${this.apiBase}/api/v2/channelsbyname/${encodeURIComponent(opts.to)}/message?bot_unique_name=${encodeURIComponent(this.botId)}`;
     }
