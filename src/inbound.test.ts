@@ -8208,21 +8208,22 @@ describe("unmentioned always-on group turns (issue #283)", () => {
       ]);
     });
 
-    it("waits for Core's 1.5s start gate on tool work: fast NO_REPLY posts nothing, longer work edits into final", async () => {
+    it("keeps screening silent across tool calls even past 1.5s, then starts draft only on commitment", async () => {
       vi.useFakeTimers();
       try {
-        // Fast tool check followed by immediate NO_REPLY: zero posts.
+        // Screening tool calls + exploratory items + reasoning followed by NO_REPLY: zero posts.
         const silentClient = makeTurnClient();
         const silentRuntime = makeTurnRuntime(async (turn) => {
           await turn.replyOptions?.onToolStart?.({ name: "read", args: { path: "notes.md" } });
-          await vi.advanceTimersByTimeAsync(1_000);
+          await turn.replyOptions?.onItemEvent?.({ kind: "tool", name: "history_read", title: "context" });
+          await vi.advanceTimersByTimeAsync(5_000);
           return {
             admission: { kind: "dispatch" },
             dispatched: true,
             dispatchResult: {
               deliberateSilentTerminalReply: true,
               queuedFinal: false,
-              counts: { tool: 1, block: 0, final: 0 },
+              counts: { tool: 2, block: 0, final: 0 },
             },
           };
         });
@@ -8230,31 +8231,40 @@ describe("unmentioned always-on group turns (issue #283)", () => {
           runtime: silentRuntime,
           cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
           account: progressAlwaysOnAccount(),
-          parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-fast-tool-silent" }))!,
+          parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-screen-tool-silent" }))!,
           client: silentClient,
         });
         await vi.advanceTimersByTimeAsync(2_000);
         expect(silentClient.calls).toHaveLength(0);
 
-        // Tool work crossing Core's 1.5s start gate then answering: one draft edited into final.
+        // Screening tool call posts nothing; commitment (narration) starts draft,
+        // subsequent tool use updates it, and final reply edits the same message id.
         const answerClient = makeTurnClient();
         const answerRuntime = makeTurnRuntime(async (turn) => {
-          await turn.replyOptions?.onToolStart?.({ name: "read", args: { path: "notes.md" } });
-          await vi.advanceTimersByTimeAsync(1_600);
+          await turn.replyOptions?.onToolStart?.({ name: "history_read", args: { limit: 10 } });
+          await vi.advanceTimersByTimeAsync(5_000);
+          expect(answerClient.calls).toHaveLength(0);
+
+          await turn.replyOptions?.onNarrationUpdate?.({ text: "Checking the logs for you" });
+          expect(answerClient.calls.filter((c) => c.op === "send")).toHaveLength(1);
+
+          await turn.replyOptions?.onToolStart?.({ name: "exec", args: { cmd: "status" } });
           await turn.delivery.deliver({ text: "Found it in notes.md" }, { kind: "final", final: true });
         });
         await dispatchCliqInbound({
           runtime: answerRuntime,
           cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
           account: progressAlwaysOnAccount(),
-          parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-slow-tool-answer" }))!,
+          parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-commit-then-tool" }))!,
           client: answerClient,
         });
         const sends = answerClient.calls.filter((c) => c.op === "send");
         const edits = answerClient.calls.filter((c) => c.op === "edit");
         expect(sends).toHaveLength(1);
         expect(sends[0]?.text).not.toBe("💭 …");
-        expect(edits.map((e) => e.messageId)).toEqual([sends[0]!.messageId]);
+        expect(sends[0]?.text).toContain("Checking the logs for you");
+        expect(edits.length).toBeGreaterThanOrEqual(2);
+        expect(new Set(edits.map((e) => e.messageId))).toEqual(new Set([sends[0]!.messageId]));
         expect(edits.at(-1)?.text).toBe("Found it in notes.md");
       } finally {
         vi.useRealTimers();
