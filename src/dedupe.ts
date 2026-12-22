@@ -174,6 +174,7 @@ export function resetCliqDedupeForTest(): void {
   contentDedupe = null;
   contentTurnsInFlight.clear();
   inFlightEventTurns.clear();
+  activeConversationTurns.clear();
 }
 
 export interface CliqInFlightEventTurn {
@@ -302,6 +303,54 @@ export function beginCliqInFlightEventTurn(
 export interface CliqContentTurn {
   hadInFlightTurn: boolean;
   finish: () => void;
+}
+
+export interface CliqActiveConversationTurn {
+  hadActiveTurn: boolean;
+  finish: () => void;
+}
+
+const activeConversationTurns = new Map<string, number>();
+
+/**
+ * Track active in-flight DM turns per `(accountId, sessionKey, target)` so a
+ * second, different DM arriving while turn 1 is still active does not post an
+ * eager thinking placeholder that Core will immediately strand when accepting
+ * the message as a steer or deferred follow-up (issue #385).
+ *
+ * Distinct from {@link beginCliqInFlightEventTurn} (#363), which suppresses
+ * identical-content `evt:` retries from dispatching a second agent run: this
+ * helper never suppresses dispatch — it only reports whether an earlier DM
+ * turn is already active on the same conversation lane so the caller can skip
+ * posting a second placeholder.
+ *
+ * Strictly in-flight only: `finish()` decrements the counter and clears the
+ * entry when the last overlapping turn settles, so sequential turns always
+ * get a fresh placeholder.
+ */
+export function beginCliqActiveConversationTurn(params: {
+  accountId: string | null | undefined;
+  sessionKey: string | undefined;
+  target: string | undefined;
+}): CliqActiveConversationTurn | null {
+  const session = params.sessionKey?.trim() ?? "";
+  const target = params.target?.trim() ?? "";
+  if (!session || !target) return null;
+  const ns = params.accountId ?? "default";
+  const key = `cliq:${ns}:dm-active:${session}:${target}`;
+  const active = activeConversationTurns.get(key) ?? 0;
+  activeConversationTurns.set(key, active + 1);
+  let finished = false;
+  return {
+    hadActiveTurn: active > 0,
+    finish: () => {
+      if (finished) return;
+      finished = true;
+      const current = activeConversationTurns.get(key) ?? 0;
+      if (current <= 1) activeConversationTurns.delete(key);
+      else activeConversationTurns.set(key, current - 1);
+    },
+  };
 }
 
 const contentTurnsInFlight = new Map<string, number>();

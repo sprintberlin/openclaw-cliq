@@ -90,10 +90,11 @@ describe("gateway smoke #351 progress-mode stage", () => {
     expect(stage).toMatch(/sends_c" != "1" \] \|\| \[ "\$turns_c" != "1"/);
   });
 
-  it("requires a refused placeholder delete on the 351 DM that was a real placeholder", () => {
+  it("asserts no second placeholder and no redundant placeholder delete on the deferred 351 DM (#385)", () => {
+    expect(stage).toMatch(/placeholders\.length !== 1/);
     expect(stage).toMatch(/op\.operation === "delete" && op\.chatId === "CT_351_dm"/);
     expect(stage).toMatch(/placeholders\.has\(op\.messageId\)/);
-    expect(stage).toMatch(/delete_351" -lt 1/);
+    expect(stage).toMatch(/delete_351" != "0"/);
   });
 
   it("asserts both the closed-consumer loop and presentation cleanup errors, after the pair and after C", () => {

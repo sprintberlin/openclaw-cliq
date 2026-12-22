@@ -1235,12 +1235,8 @@ const released = ops.findIndex((op) => op.operation === "model-release");
 const requestedB = ops.some((op) => op.operation === "model-request" && /stage4b-351-b-/.test(op.marker ?? ""));
 if (held < 0 || released >= 0 || requestedB) process.exit(1);
 const placeholders = ops.filter((op) => op.operation === "send" && op.to === "user-351" && op.text === "\u{1F4AD} \u2026");
-const secondPlaceholder = placeholders[1];
-if (!secondPlaceholder) process.exit(1);
-const retired = ops.some((op, index) => index > held
-  && (op.operation === "delete" || op.operation === "edit")
-  && op.chatId === "CT_351_dm" && op.messageId === secondPlaceholder.messageId);
-if (!retired) process.exit(1);
+// Issue #385: a second DM arriving while turn A is active must not post a second placeholder.
+if (placeholders.length !== 1) process.exit(1);
 let db;
 try {
   db = new DatabaseSync(dbPath, { readOnly: true });
@@ -1276,13 +1272,15 @@ const fs = require("fs");
 const ops = fs.readFileSync(process.argv[2], "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
 if (ops.some((op) => op.operation === "model-release")) process.exit(1);
 if (ops.some((op) => op.operation === "model-request" && /stage4b-351-b-/.test(op.marker ?? ""))) process.exit(1);
+const placeholders = ops.filter((op) => op.operation === "send" && op.to === "user-351" && op.text === "\u{1F4AD} \u2026");
+if (placeholders.length !== 1) process.exit(1);
 NODE
   then
-    echo "FAIL: latch was released or B started its own model turn during the settling interval" >&2
+    echo "FAIL: latch was released, B started its own model turn, or a second placeholder was posted during the settling interval" >&2
     cat "$MESSAGE_OPS_LOG" >&2
     exit 1
   fi
-  echo "OK: second turn was deferred to the active run while latched: its placeholder was retired by the deferred-to-active-run path, no model call was made for it, its durable ingress event is still claimed, and the first event completed on adoption"
+  echo "OK: second turn was deferred to the active run while latched: no second placeholder was posted (#385), no model call was made for it, its durable ingress event is still claimed, and the first event completed on adoption"
 
   release_code="$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X POST "http://127.0.0.1:$MOCK_PORT/__stage4b/release-351")"
   if [ "$release_code" != "204" ]; then
@@ -1322,8 +1320,8 @@ console.log(ops.filter((op) => op.operation === "delete" && op.chatId === "CT_35
   && op.status === 400 && placeholders.has(op.messageId)).length);
 NODE
   )"
-  if [ "$delete_351" -lt 1 ]; then
-    echo "FAIL: thinking placeholder delete refusal was never exercised" >&2
+  if [ "$delete_351" != "0" ]; then
+    echo "FAIL: deferred DM triggered an unexpected placeholder delete ($delete_351)" >&2
     cat "$MESSAGE_OPS_LOG" >&2
     exit 1
   fi
@@ -1341,7 +1339,7 @@ NODE
     grep -E "$PRESENTATION_ERRORS" "$GW351_LOG" | head -n 20 >&2
     exit 1
   fi
-  echo "OK: no consumer-is-closed/mailbox loop and no presentation cleanup errors (placeholder deletes refused: $delete_351)"
+  echo "OK: no consumer-is-closed/mailbox loop and no presentation cleanup errors (no redundant placeholder delete attempted)"
 
   ack_351_c="$(curl -s -w "\n%{http_code}" --max-time 30 -X POST "$WEBHOOK_URL" \
     -H "x-cliq-webhook-secret: smoke-webhook-secret" \
