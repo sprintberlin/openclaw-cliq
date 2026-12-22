@@ -446,14 +446,13 @@ describe("cliq plugin", () => {
     }
     expect(seen).toHaveLength(1);
     const parsed = JSON.parse(seen[0].body) as { text: string };
-    // Channel posts route to channelsbyname/<unique_name>/message with the
-    // bot identity as a bot_unique_name query param. The body is just
-    // { text } — NO chatid key (the bot endpoint rejects it: issue #26).
-    expect(seen[0].url).toContain("/channelsbyname/CT_channel_chat/message");
+    // Channel posts default to v3: channelsbyname/<unique_name>/messages with
+    // bot_unique_name query param and { text, sync_message: true } (issue #379).
+    expect(seen[0].url).toContain("/channelsbyname/CT_channel_chat/messages");
     expect(seen[0].url).toContain("bot_unique_name=bot");
     expect(parsed).not.toHaveProperty("chatid");
     expect(parsed).not.toHaveProperty("userids");
-    expect(parsed.text).toBe("hello group");
+    expect(parsed).toEqual({ text: "hello group", sync_message: true });
   });
 
   it("sendText routes cliq:channel:<name> through channelsbyname (issue #26)", async () => {
@@ -490,16 +489,18 @@ describe("cliq plugin", () => {
       globalThis.fetch = original;
     }
     expect(seen).toHaveLength(1);
-    expect(seen[0].url).toContain("/channelsbyname/dev-team/message");
+    expect(seen[0].url).toContain("/api/v3/channelsbyname/dev-team/messages");
     expect(seen[0].url).toContain("bot_unique_name=bot");
+    expect(JSON.parse(seen[0].body)).toEqual({ text: "hi team", sync_message: true });
   });
 
-  it("sendText uses ZohoCliq.Channels.UPDATE scope for channels, Webhooks.CREATE for DMs (issue #26)", async () => {
+  it("sendText uses ZohoCliq.Channels.UPDATE scope for explicit v2 channels, Webhooks.CREATE for DMs and default v3 channels", async () => {
     setCliqClientRegistry(null);
     const cfg = cfgWith({
       clientId: "id",
       clientSecret: "secret",
       botId: "bot",
+      apiVersion: { channelPost: "v2" },
     });
     const oauthScopes: string[] = [];
     const original = globalThis.fetch;
@@ -1017,12 +1018,12 @@ describe("CliqClient.sendMessage v3 channel post (apiVersion==='v3')", () => {
         method: init?.method,
         body: init?.body as string,
       });
-      // v3 channel post returns 204 No response (no message id).
-      return new Response(JSON.stringify({ "Response Code": "204 No response" }), { status: 200 });
+      // Live v3 channel response with sync_message: 200 { message_id } (issue #379).
+      return new Response(JSON.stringify({ message_id: "1797929349257%2019812888713" }), { status: 200 });
     }) as typeof fetch;
     try {
       const result = await client.sendMessage({ to: "dev-team", isDm: false, text: "hello v3" });
-      expect(result.messageId).toBeUndefined();
+      expect(result.messageId).toBe("1797929349257 19812888713");
       expect(result.chatId).toBeUndefined();
     } finally {
       globalThis.fetch = original;
@@ -1035,33 +1036,99 @@ describe("CliqClient.sendMessage v3 channel post (apiVersion==='v3')", () => {
     expect(post).toBeDefined();
     expect(post!.url).toContain("/api/v3/channelsbyname/dev-team/messages");
     expect(post!.url).toContain("bot_unique_name=bot");
-    // The body is the v3 shape: { text } (no userids, no chatid).
-    expect(JSON.parse(post!.body!)).toEqual({ text: "hello v3" });
+    // The body is the v3 shape: { text, sync_message } (no userids, no chatid).
+    expect(JSON.parse(post!.body!)).toEqual({ text: "hello v3", sync_message: true });
   });
 
-  it("defaults to v2 channel post when apiVersion is unset (no v3 path)", async () => {
+  it("defaults to v3 channel post with sync_message: true when apiVersion is unset", async () => {
     setCliqClientRegistry(null);
     const { CliqClient } = await import("./client.js");
     const client = new CliqClient("id", "secret", "bot");
-    const seen: { url: string; scope?: string | null }[] = [];
+    const seen: { url: string; method?: string; body?: string; scope?: string | null; grantType?: string | null }[] = [];
     const original = globalThis.fetch;
-    globalThis.fetch = (async (url: URL | string) => {
+    globalThis.fetch = (async (url: URL | string, init?: RequestInit) => {
       const urlStr = typeof url === "string" ? url : url.toString();
       if (urlStr.includes("/oauth/v2/token")) {
-        const scope = new URL(urlStr).searchParams.get("scope");
-        seen.push({ url: "oauth", scope });
+        const u = new URL(urlStr);
+        seen.push({ url: "oauth", scope: u.searchParams.get("scope"), grantType: u.searchParams.get("grant_type") });
         return new Response(JSON.stringify({ access_token: "t", expires_in: 3600 }), { status: 200 });
       }
-      return new Response(JSON.stringify({ id: "msg-v2" }), { status: 200 });
+      seen.push({ url: urlStr, method: init?.method, body: init?.body as string });
+      return new Response(JSON.stringify({ message_id: "1797929349257%2019812888713" }), { status: 200 });
     }) as typeof fetch;
+    let ref;
     try {
-      await client.sendMessage({ to: "dev-team", isDm: false, text: "hi" });
+      ref = await client.sendMessage({ to: "dev-team", isDm: false, text: "hi" });
     } finally {
       globalThis.fetch = original;
     }
-    // Default v2 channel post requests Channels.UPDATE scope.
     const oauth = seen.find((s) => s.url === "oauth");
-    expect(oauth?.scope).toBe("ZohoCliq.Channels.UPDATE");
+    expect(oauth?.grantType).toBe("client_credentials");
+    expect(oauth?.scope).toBe("ZohoCliq.Webhooks.CREATE");
+    const post = seen.find((s) => s.method === "POST");
+    expect(post?.url).toContain("/api/v3/channelsbyname/dev-team/messages?bot_unique_name=bot");
+    expect(JSON.parse(post!.body!)).toEqual({ text: "hi", sync_message: true });
+    expect(ref).toEqual({ messageId: "1797929349257 19812888713", chatId: undefined });
+  });
+
+  it("explicit apiVersion channelPost='v2' keeps v2 endpoint, Channels.UPDATE scope, and { text } body (no sync_message)", async () => {
+    setCliqClientRegistry(null);
+    const { CliqClient } = await import("./client.js");
+    const client = new CliqClient("id", "secret", "bot", undefined, undefined, undefined, undefined, "rt-tok", { channelPost: "v2" });
+    const seen: { url: string; method?: string; body?: string; scope?: string | null; grantType?: string | null }[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (url: URL | string, init?: RequestInit) => {
+      const urlStr = typeof url === "string" ? url : url.toString();
+      if (urlStr.includes("/oauth/v2/token")) {
+        const u = new URL(urlStr);
+        seen.push({ url: "oauth", scope: u.searchParams.get("scope"), grantType: u.searchParams.get("grant_type") });
+        return new Response(JSON.stringify({ access_token: "t", expires_in: 3600 }), { status: 200 });
+      }
+      seen.push({ url: urlStr, method: init?.method, body: init?.body as string });
+      return new Response(JSON.stringify({ id: "msg-v2" }), { status: 200 });
+    }) as typeof fetch;
+    let ref;
+    try {
+      ref = await client.sendMessage({ to: "dev-team", isDm: false, text: "hi" });
+    } finally {
+      globalThis.fetch = original;
+    }
+    const oauth = seen.find((s) => s.url === "oauth");
+    expect(oauth?.grantType).toBe("refresh_token");
+    expect(oauth?.scope).toBeNull();
+    const post = seen.find((s) => s.method === "POST");
+    expect(post?.url).toContain("/api/v2/channelsbyname/dev-team/message?bot_unique_name=bot");
+    expect(JSON.parse(post!.body!)).toEqual({ text: "hi" });
+    expect(ref).toEqual({ messageId: "msg-v2", chatId: undefined });
+  });
+
+  it("decodes v3 channel { message_id } once and re-encodes %20 exactly once on editMessage", async () => {
+    setCliqClientRegistry(null);
+    const { CliqClient } = await import("./client.js");
+    const client = new CliqClient("id", "secret", "bot", undefined, undefined, undefined, undefined, "rt-tok");
+    const seen: { url: string; method?: string }[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (url: URL | string, init?: RequestInit) => {
+      const urlStr = typeof url === "string" ? url : url.toString();
+      if (urlStr.includes("/oauth/v2/token")) {
+        return new Response(JSON.stringify({ access_token: "t", expires_in: 3600 }), { status: 200 });
+      }
+      seen.push({ url: urlStr, method: init?.method });
+      if (init?.method === "POST") {
+        return new Response(JSON.stringify({ message_id: "1797929349257%2019812888713" }), { status: 200 });
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      const ref = await client.sendMessage({ to: "dev-team", isDm: false, text: "💭 …" });
+      expect(ref.messageId).toBe("1797929349257 19812888713");
+      await client.editMessage({ chatId: "CT_chan", messageId: ref.messageId!, text: "done" });
+    } finally {
+      globalThis.fetch = original;
+    }
+    const put = seen.find((s) => s.method === "PUT");
+    expect(put?.url).toContain("/api/v2/chats/CT_chan/messages/1797929349257%2019812888713");
+    expect(put?.url).not.toContain("%2520");
   });
 
   it("v3 channel post still uses client_credentials Webhooks.CREATE even when a refresh token is configured", async () => {
@@ -1667,9 +1734,9 @@ describe("CliqClient placeholder delete cleanup (issue #352)", () => {
 });
 
 describe("resolveCliqApiVersion — per-family resolution + locked v2 families", () => {
-  it("applies built-in defaults when config is unset (dmPost=v3, others v2)", () => {
+  it("applies built-in defaults when config is unset (dmPost=v3, channelPost=v3, others v2)", () => {
     expect(resolveCliqApiVersion(undefined, "dmPost")).toBe("v3");
-    expect(resolveCliqApiVersion(undefined, "channelPost")).toBe("v2");
+    expect(resolveCliqApiVersion(undefined, "channelPost")).toBe("v3");
     expect(resolveCliqApiVersion(undefined, "channelCard")).toBe("v2");
     expect(resolveCliqApiVersion(undefined, "delete")).toBe("v2");
   });

@@ -702,7 +702,7 @@ describe("cliq apiVersion manifest schema (issue #86)", () => {
     expect(errors.some((e) => e.includes("not one of"))).toBe(true);
   });
 
-  it("omitted apiVersion resolves dmPost→v3 and the rest→v2 through the full config-resolution path", () => {
+  it("omitted apiVersion resolves dmPost→v3, channelPost→v3, and the rest→v2 through the full config-resolution path", () => {
     // This is the regression that was broken when the manifest injected a "v2"
     // default: the runtime-resolved config differed from the raw one. With the
     // manifest `default` removed, an omitted `apiVersion` stays `undefined`
@@ -711,7 +711,7 @@ describe("cliq apiVersion manifest schema (issue #86)", () => {
     const resolved = resolveCliqConfig(cfg);
     expect(resolved.apiVersion).toBeUndefined();
     expect(resolveCliqApiVersion(resolved.apiVersion, "dmPost")).toBe("v3");
-    expect(resolveCliqApiVersion(resolved.apiVersion, "channelPost")).toBe("v2");
+    expect(resolveCliqApiVersion(resolved.apiVersion, "channelPost")).toBe("v3");
     expect(resolveCliqApiVersion(resolved.apiVersion, "channelCard")).toBe("v2");
     expect(resolveCliqApiVersion(resolved.apiVersion, "delete")).toBe("v2");
   });

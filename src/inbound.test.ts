@@ -3643,6 +3643,338 @@ describe("dispatchCliqInbound — thinking placeholder (issue #47)", () => {
     expect(client.resolveChannelChatId).not.toHaveBeenCalled();
   });
 
+  it("edits one channel message through placeholder -> progress edits -> final with default v3 channelPost (issue #379)", async () => {
+    const client = makeMockClient({ channelChatId: "CT_fallback" });
+    client.sendMessage = vi.fn(async (o: { to: string; text: string; isDm?: boolean }) => {
+      client.sends.push(o);
+      return { messageId: "1797929349257 19812888713" };
+    });
+    const parsed = parseCliqWebhookPayload(groupPayload());
+    const runtime = mockRuntimeWithDeliver("final channel answer");
+    const baseRunBound = runtime.channel.inbound.run!.bind(runtime.channel.inbound);
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        replyOptions?: {
+          onPlanUpdate?: (payload: {
+            phase: "update";
+            explanation?: string;
+            steps?: Array<{ step: string; status: "in_progress" }>;
+          }) => Promise<unknown>;
+        };
+      };
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Step one",
+        steps: [{ step: "Read docs", status: "in_progress" }],
+      });
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Step two",
+        steps: [{ step: "Edit code", status: "in_progress" }],
+      });
+      return await baseRunBound(params);
+    };
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        thinking: { mode: "placeholder", text: "💭 …" },
+        refreshToken: "rt",
+        blockStreaming: true,
+        streaming: { mode: "progress", progress: {} },
+        streamingMinEditIntervalMs: 0,
+      }),
+      parsed: parsed!,
+      client,
+    });
+    expect(client.sends).toHaveLength(1);
+    expect(client.sends[0].isDm).toBe(false);
+    expect(client.edits.length).toBeGreaterThanOrEqual(3);
+    for (const edit of client.edits) {
+      expect(edit.chatId).toBe("CT_channel_chat");
+      expect(edit.messageId).toBe("1797929349257 19812888713");
+    }
+    expect(client.edits[0].text).toContain("Step one");
+    expect(client.edits[1].text).toContain("Step two");
+    expect(client.edits.at(-1)?.text).toBe("final channel answer");
+    expect(client.resolveChannelChatId).not.toHaveBeenCalled();
+  });
+
+  it("resolves channel chat id via resolveChannelChatId when inbound chat id is absent (issue #379)", async () => {
+    const client = makeMockClient({ channelChatId: "CT_resolved_chan" });
+    client.sendMessage = vi.fn(async (o: { to: string; text: string; isDm?: boolean }) => {
+      client.sends.push(o);
+      return { messageId: "1797929349257 19812888713" };
+    });
+    const parsed = parseCliqWebhookPayload(groupPayload());
+    expect(parsed).not.toBeNull();
+    // Simulate a group turn with no inbound chat id.
+    parsed!.chatId = "";
+    const runtime = mockRuntimeWithDeliver("final channel answer");
+    const baseRunBound = runtime.channel.inbound.run!.bind(runtime.channel.inbound);
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        replyOptions?: {
+          onPlanUpdate?: (payload: {
+            phase: "update";
+            explanation?: string;
+            steps?: Array<{ step: string; status: "in_progress" }>;
+          }) => Promise<unknown>;
+        };
+      };
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Working",
+        steps: [{ step: "Lookup chat id", status: "in_progress" }],
+      });
+      return await baseRunBound(params);
+    };
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        thinking: { mode: "placeholder", text: "💭 …" },
+        refreshToken: "rt",
+        blockStreaming: true,
+        streaming: { mode: "progress", progress: {} },
+        streamingMinEditIntervalMs: 0,
+      }),
+      parsed: parsed!,
+      client,
+    });
+    expect(client.resolveChannelChatId).toHaveBeenCalledWith("dev-team");
+    expect(client.edits.at(-1)).toMatchObject({
+      chatId: "CT_resolved_chan",
+      messageId: "1797929349257 19812888713",
+      text: "final channel answer",
+    });
+  });
+
+  it("enables no-placeholder group progress drafts by default (v3 channelPost) and keeps explicit v2 final-only (issue #379)", async () => {
+    const runWithMode = async (apiVersion: undefined | { channelPost: "v2" }) => {
+      const client = makeMockClient({ channelChatId: "CT_chan" });
+      const parsed = parseCliqWebhookPayload(groupPayload());
+      let visibleDuring: boolean | undefined;
+      const runtime = mockRuntimeWithDeliver("unused");
+      runtime.channel.inbound.run = async (params) => {
+        const adapter = (params as unknown as {
+          adapter: { resolveTurn: (...args: unknown[]) => unknown };
+        }).adapter;
+        const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+          replyOptions?: {
+            onPlanUpdate?: (payload: {
+              phase: "update";
+              explanation?: string;
+              steps?: Array<{ step: string; status: "in_progress" }>;
+            }) => Promise<unknown>;
+            isProgressDraftVisible?: () => boolean;
+          };
+          delivery: {
+            deliver: (payload: { text?: string }, info?: { final?: boolean }) => Promise<void>;
+          };
+        };
+        await turn.replyOptions?.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Checking",
+          steps: [{ step: "Read docs", status: "in_progress" }],
+        });
+        visibleDuring = turn.replyOptions?.isProgressDraftVisible?.();
+        await turn.delivery.deliver({ text: "final answer" }, { final: true });
+      };
+      await dispatchCliqInbound({
+        runtime,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: account({
+          apiVersion,
+          thinking: { mode: "off", text: "" },
+          refreshToken: "rt",
+          blockStreaming: true,
+          streaming: { mode: "progress", progress: {} },
+          streamingMinEditIntervalMs: 0,
+        }),
+        parsed: parsed!,
+        client,
+      });
+      return { client, visible: visibleDuring };
+    };
+
+    const v3 = await runWithMode(undefined);
+    expect(v3.visible).toBe(true);
+    expect(v3.client.sends).toHaveLength(1);
+    expect(v3.client.sends[0].text).toContain("Checking");
+    expect(v3.client.edits.at(-1)).toMatchObject({
+      chatId: "CT_channel_chat",
+      messageId: "ph-1",
+      text: "final answer",
+    });
+
+    const v2 = await runWithMode({ channelPost: "v2" });
+    expect(v2.visible).toBe(false);
+    expect(v2.client.sends.map((entry) => entry.text)).toEqual(["final answer"]);
+    expect(v2.client.edits).toHaveLength(0);
+  });
+
+  it("keeps group progress inactive without refreshToken even on default v3 channelPost (issue #379)", async () => {
+    const client = makeMockClient({ channelChatId: "CT_chan" });
+    const parsed = parseCliqWebhookPayload(groupPayload());
+    let progressVisible: (() => boolean) | undefined;
+    const runtime = mockRuntimeWithDeliver("unused");
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        replyOptions?: {
+          onPlanUpdate?: (payload: {
+            phase: "update";
+            explanation?: string;
+            steps?: Array<{ step: string; status: "in_progress" }>;
+          }) => Promise<unknown>;
+          isProgressDraftVisible?: () => boolean;
+        };
+        delivery: {
+          deliver: (payload: { text?: string }, info?: { final?: boolean }) => Promise<void>;
+        };
+      };
+      progressVisible = turn.replyOptions?.isProgressDraftVisible;
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Checking",
+        steps: [{ step: "Read docs", status: "in_progress" }],
+      });
+      await turn.delivery.deliver({ text: "final answer" }, { final: true });
+    };
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        thinking: { mode: "placeholder", text: "💭 …" },
+        refreshToken: undefined,
+        blockStreaming: true,
+        streaming: { mode: "progress", progress: {} },
+        streamingMinEditIntervalMs: 0,
+      }),
+      parsed: parsed!,
+      client,
+    });
+    expect(progressVisible?.()).toBe(false);
+    expect(client.sends.map((entry) => entry.text)).toEqual(["final answer"]);
+    expect(client.edits).toHaveLength(0);
+  });
+
+  it("keeps unmentioned always-on group turns silent on default v3 channelPost (#283/#311/#379)", async () => {
+    const client = makeMockClient({ channelChatId: "CT_chan" });
+    const parsed = parseCliqWebhookPayload({
+      handler: "participation_handler",
+      message: "just chatting in channel",
+      user: { id: "u1", name: "Alice" },
+      chat: { id: "CT_channel_chat", type: "channel", unique_name: "dev-team" },
+      eventId: "evt-unmentioned-v3-379",
+    });
+    const runtime = mockRuntimeWithDeliver("unused");
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        replyOptions?: {
+          onPlanUpdate?: (payload: {
+            phase: "update";
+            explanation?: string;
+            steps?: Array<{ step: string; status: "in_progress" }>;
+          }) => Promise<unknown>;
+        };
+      };
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Should stay silent",
+        steps: [{ step: "Read docs", status: "in_progress" }],
+      });
+      return {
+        admission: { kind: "dispatch" },
+        dispatched: true,
+        dispatchResult: { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 } },
+      };
+    };
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        thinking: { mode: "placeholder", text: "💭 …" },
+        refreshToken: "rt",
+        blockStreaming: true,
+        streaming: { mode: "progress", progress: {} },
+        groups: { "dev-team": { requireMention: false } },
+      }),
+      parsed: parsed!,
+      client,
+    });
+    expect(client.sends).toHaveLength(0);
+    expect(client.edits).toHaveLength(0);
+    expect(client.deletes).toHaveLength(0);
+  });
+
+  it("posts at most one progress update on explicit v2 channelPost when Zoho returns no message id", async () => {
+    const client = makeMockClient({
+      groupSendWithoutId: true,
+      channelChatId: undefined,
+    });
+    const parsed = parseCliqWebhookPayload(groupPayload());
+    const runtime = mockRuntimeWithDeliver("final answer");
+    const baseRunBound = runtime.channel.inbound.run!.bind(runtime.channel.inbound);
+    runtime.channel.inbound.run = async (params) => {
+      const adapter = (params as unknown as {
+        adapter: { resolveTurn: (...args: unknown[]) => unknown };
+      }).adapter;
+      const turn = adapter.resolveTurn({}, {}, {}) as unknown as {
+        replyOptions?: {
+          onPlanUpdate?: (payload: {
+            phase: "update";
+            explanation?: string;
+            steps?: Array<{ step: string; status: "in_progress" }>;
+          }) => Promise<unknown>;
+        };
+      };
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Checking the docs",
+        steps: [{ step: "Read docs", status: "in_progress" }],
+      });
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Reading more docs",
+        steps: [{ step: "Read more docs", status: "in_progress" }],
+      });
+      return await baseRunBound(params);
+    };
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+      account: account({
+        apiVersion: { channelPost: "v2" },
+        thinking: { mode: "placeholder", text: "💭 …" },
+        refreshToken: "rt",
+        blockStreaming: true,
+        streaming: { mode: "progress", progress: {} },
+        streamingMinEditIntervalMs: 0,
+      }),
+      parsed: parsed!,
+      client,
+    });
+    expect(client.sends).toHaveLength(3);
+    expect(client.sends[0].text).toBe("💭 …");
+    expect(client.sends[1].text).toContain("Checking the docs");
+    expect(client.sends[2].text).toBe("final answer");
+    expect(client.edits).toHaveLength(0);
+    expect(client.deletes).toHaveLength(0);
+  });
+
   it("posts a Message Card status indicator in card mode (DM, v3-style sendCard)", async () => {
     const client = makeMockClient({ placeholderChatId: "chat-u1" });
     const parsed = parseCliqWebhookPayload(dmPayload());

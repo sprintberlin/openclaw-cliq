@@ -11,6 +11,10 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+### Added
+
+- Live in-place progress drafts and thinking placeholders in channels by default (#379). `CLIQ_API_FAMILY_DEFAULTS.channelPost` now defaults to `"v3"`, and v3 channel text posts (`POST /api/v3/channelsbyname/{name}/messages?bot_unique_name={bot}`) send `{ text, sync_message: true }` so Zoho returns HTTP 200 `{ message_id }` (URL-encoded, decoded once by `parseCliqMessageRef`) instead of HTTP 204 without an id. Editing still uses `PUT /api/v2/chats/{chatId}/messages/{messageId}` (`ZohoCliq.Messages.UPDATE` on a user-context `refreshToken`, no new OAuth scope) with the inbound chat id or `resolveChannelChatId`. No-id sends continue to degrade to the bounded single-progress-message fallback without losing the final answer; unmentioned always-on channel turns stay silent (#283/#311). Explicit `apiVersion: { channelPost: "v2" }` (or string `"v2"`) restores the v2 channel path. `openclaw doctor` / `openclaw cliq doctor` now warn when `streaming.mode` is not `"off"`, groups may be used, and `channelPost` resolves to `"v2"` or `refreshToken` is absent, naming the exact fix.
+
 ### Fixed
 
 - In-flight Deluge handler retries that mint a fresh `eventId` while turn 1 is still running no longer send a second `💭 …` placeholder or start a duplicate turn (#363). `dispatchCliqInbound` now tracks active in-flight `evt:` turns by `(account, conversation, sender, content)` before the first `await` and suppresses an equivalent concurrent `evt:` delivery with `[cliq] inbound skipped: inflight (… detail=equivalent_event_inflight)` while releasing the slot in `finally` so sequential identical turns (e.g. `/new` → `/new`), genuine follow-ups with different text, abort intents (`/stop`), and retries after a failed turn remain unaffected. `createLiveEditDeliver` also serializes an in-flight initial `sendNew` when no thinking placeholder is configured so overlapping progress and final deliveries reuse one message id.

@@ -177,7 +177,7 @@ describe("resolveCliqConfig — per-account resolution", () => {
     expect(account.allowFrom).toEqual(["u1"]);
   });
 
-  it("defaults dmPost to v3 (and the other families to v2) when apiVersion is unset (single-account)", () => {
+  it("defaults dmPost and channelPost to v3 (and the other families to v2) when apiVersion is unset (single-account)", () => {
     const cfg = {
       channels: {
         cliq: { clientId: "id", clientSecret: "secret", botId: "bot" },
@@ -187,7 +187,7 @@ describe("resolveCliqConfig — per-account resolution", () => {
     // Unset → raw config is undefined; per-family defaults apply.
     expect(resolved.apiVersion).toBeUndefined();
     expect(resolveCliqApiVersion(resolved.apiVersion, "dmPost")).toBe("v3");
-    expect(resolveCliqApiVersion(resolved.apiVersion, "channelPost")).toBe("v2");
+    expect(resolveCliqApiVersion(resolved.apiVersion, "channelPost")).toBe("v3");
     expect(resolveCliqApiVersion(resolved.apiVersion, "channelCard")).toBe("v2");
     expect(resolveCliqApiVersion(resolved.apiVersion, "delete")).toBe("v2");
   });
@@ -242,9 +242,9 @@ describe("resolveCliqConfig — per-account resolution", () => {
     // alpha: global v3 override → all migratable families v3.
     expect(resolveCliqApiVersion(alpha.apiVersion, "dmPost")).toBe("v3");
     expect(resolveCliqApiVersion(alpha.apiVersion, "channelPost")).toBe("v3");
-    // beta: unset → defaults (dmPost v3, others v2).
+    // beta: unset → defaults (dmPost + channelPost v3, others v2).
     expect(resolveCliqApiVersion(beta.apiVersion, "dmPost")).toBe("v3");
-    expect(resolveCliqApiVersion(beta.apiVersion, "channelPost")).toBe("v2");
+    expect(resolveCliqApiVersion(beta.apiVersion, "channelPost")).toBe("v3");
   });
 
   it("rejects an unknown apiVersion string value (falls back to defaults)", () => {
@@ -260,7 +260,7 @@ describe("resolveCliqConfig — per-account resolution", () => {
     // Unknown string → normalized to undefined → defaults apply.
     expect(resolved.apiVersion).toBeUndefined();
     expect(resolveCliqApiVersion(resolved.apiVersion, "dmPost")).toBe("v3");
-    expect(resolveCliqApiVersion(resolved.apiVersion, "channelPost")).toBe("v2");
+    expect(resolveCliqApiVersion(resolved.apiVersion, "channelPost")).toBe("v3");
   });
 
   it("throws on a per-account section missing required credentials", () => {

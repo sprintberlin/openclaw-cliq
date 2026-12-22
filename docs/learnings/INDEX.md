@@ -58,7 +58,7 @@ One line per durable learning; full fact + tags in the linked file. `rg` this fo
 - [Sync runtime resolution only handles plaintext + env-backed refs](054-sync-runtime-resolution-only-handles-plaintext-env-backed.md)
 - [`resolveDefaultSecretProviderAlias` is NOT in the light secret subpaths](055-resolvedefaultsecretprovideralias-is-not-in-the-light-secret.md)
 - [`hasConfiguredSecretInput(value, defaults?)` (sync, `openclaw/plugin-sdk/secret-input-runtime`) is the right presence check for a secret field](056-hasconfiguredsecretinputvalue-defaults-sync-openclaw-plugin-.md)
-- [REST API v3 channel text post (the first v3 migration family)](057-rest-api-v3-channel-text-post-the-first.md)  — apis: /api/v3/channelsbyname/{CHANNEL_UNIQUE_NAME}/messages,ZohoCliq.Channels.UPDATE,ZohoCliq.Webhooks.CREATE
+- [REST API v3 channel text post returns `message_id` only with `sync_message`](057-rest-api-v3-channel-text-post-the-first.md)  — files: src/client.ts,src/inbound.ts,src/doctor.ts · apis: /api/v3/channelsbyname/{CHANNEL_UNIQUE_NAME}/messages,/api/v2/chats/{chatId}/messages/{messageId},ZohoCliq.Channels.UPDATE,ZohoCliq.Webhooks.CREATE,ZohoCliq.Messages.UPDATE
 - [REST API v3 Message Cards (the fourth v3 migration family — `modern-inline` channel cards, issue #59)](058-rest-api-v3-message-cards-the-fourth-v3.md)  — files: src/v3-card.ts · apis: /api/v3/bots/{BOT_UNIQUE_NAME}/messages,/api/v3/channels/{CHANNEL_UNIQUE_NAME}/message,/api/v3/chats/{CHAT_ID}/messages
 - [REST API v3 `prompt` Message Card theme (issue #63)](059-rest-api-v3-prompt-message-card-theme-issue.md)  — files: src/commands.ts
 - [REST API v3 `poll` Message Card theme (issue #64)](060-rest-api-v3-poll-message-card-theme-issue.md)

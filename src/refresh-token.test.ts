@@ -92,7 +92,7 @@ describe("CliqClient refresh-token grant (issue #27)", () => {
     ).length;
   }
 
-  it("uses the refresh_token grant for a CHANNEL send when refreshToken is set", async () => {
+  it("uses the refresh_token grant for a v2 CHANNEL send when refreshToken is set", async () => {
     mockFetch({});
     const client = new CliqClient(
       "id",
@@ -103,6 +103,7 @@ describe("CliqClient refresh-token grant (issue #27)", () => {
       { maxAttempts: 1, baseDelayMs: 1, maxDelayMs: 1, sleep: async () => {}, random: () => 0 },
       undefined,
       "rt-secret",
+      { channelPost: "v2" },
     );
     await client.sendMessage({ to: "engineering", isDm: false, text: "hi channel" });
     expect(fetchCount("refresh_token")).toBe(1);
@@ -235,6 +236,7 @@ describe("CliqClient refresh-token grant (issue #27)", () => {
       { maxAttempts: 1, baseDelayMs: 1, maxDelayMs: 1, sleep: async () => {}, random: () => 0 },
       undefined,
       "RT-VALUE",
+      { channelPost: "v2" },
     );
     await client.sendMessage({ to: "engineering", isDm: false, text: "hi" });
     const refreshCall = fetchCalls.find(
@@ -291,6 +293,7 @@ describe("CliqClient refresh-token grant (issue #27)", () => {
       welcome: { enabled: false, text: "", textRejoin: "" },
     pairing: { notifyOwnerTarget: null, approveLabel: "Approve", denyLabel: "Deny", approvalTitle: "🔐 Pairing request", approvedOwnerText: "✅ Approved.", deniedOwnerText: "🚫 Denied." },
       refreshToken: "from-config-rt",
+      apiVersion: { channelPost: "v2" },
     };
     const client = resolveCliqClient(account);
     // A channel send must use the refresh-token grant — proving the
@@ -321,6 +324,7 @@ describe("CliqClient refresh-token grant (issue #27)", () => {
       welcome: { enabled: false, text: "", textRejoin: "" },
     pairing: { notifyOwnerTarget: null, approveLabel: "Approve", denyLabel: "Deny", approvalTitle: "🔐 Pairing request", approvedOwnerText: "✅ Approved.", deniedOwnerText: "🚫 Denied." },
       refreshToken: "registry-rt",
+      apiVersion: { channelPost: "v2" },
     };
     const client = registry.getOrCreate(account);
     await client.sendMessage({ to: "engineering", isDm: false, text: "hi" });

@@ -3293,7 +3293,7 @@
           "label": "Cliq API base URL (data center — defaults to EU https://cliq.zoho.eu)"
         },
         "apiVersion": {
-          "label": "REST API generation per family — string \"v2\"/\"v3\" (global override) OR object { dmPost?, channelPost?, channelCard?, delete? }. dmPost defaults to v3 (returns message id → thinking placeholder + DM live-edit); the other families default to v2. Leave unset for the built-in per-family defaults.",
+          "label": "REST API generation per family — string \"v2\"/\"v3\" (global override) OR object { dmPost?, channelPost?, channelCard?, delete? }. dmPost and channelPost default to v3 (sync_message returns message id → thinking placeholder + live-edit progress drafts in DMs and channels); channelCard and delete default to v2. Leave unset for the built-in per-family defaults.",
           "options": [
             "v2",
             "v3"
