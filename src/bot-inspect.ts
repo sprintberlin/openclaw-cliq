@@ -301,9 +301,7 @@ export function toCliqDoctorBotInspection(
   const narrowerScope =
     inspection.visibility.state === "known" && inspection.visibility.value !== "organization";
   const shapeGap = inspection.handlerContentShapes.status === "unknown" ||
-    inspection.handlerContentShapes.status === "uncovered" ||
-    inspection.handlerContentShapes.status === "declared_unexercised" ||
-    inspection.handlerContentShapes.status === "history_recovery_configured";
+    inspection.handlerContentShapes.status === "uncovered";
   if (
     unknownFacet ||
     narrowerScope ||
@@ -322,13 +320,9 @@ export function toCliqDoctorBotInspection(
         ? [
             "Grant and re-consent ZohoCliq.Bots.READ; subscriber details additionally require the bot creator or an organization administrator.",
           ]
-        : inspection.handlerContentShapes.status === "history_recovery_configured"
-          ? [
-              "History recovery is best-effort and chat access is unverified. Verify native reply/forward context with the intended users on an isolated test bot; alternatively forward context from a verified Deluge handler. Ask users to resend or describe missing content when recovery fails.",
-            ]
-          : [
-              "Reply/quote and forwarded-message context is not verified. Set channels.cliq.replyContextRecovery.enabled=true (needs a user-context refreshToken with ZohoCliq.Messages.READ) for best-effort recovery, or forward the fields from a verified Deluge handler. Verify delivery with the intended users on an isolated test bot.",
-            ];
+        : [
+            "Reply/quote and forwarded-message fields are not declared and history recovery is not enabled. Set channels.cliq.replyContextRecovery.enabled=true (needs a user-context refreshToken with ZohoCliq.Messages.READ) for best-effort recovery, or declare the fields in the Deluge handlers.",
+          ];
     return {
       status: "warn",
       evidence,

@@ -155,7 +155,7 @@ export interface CliqDoctorDeps {
    * Probe for the Core durable ingress surface (`runtime.state.openChannelIngressQueue`).
    * - `true` / `false` — the surface was inspected in this process.
    * - `undefined` — unknown (offline `openclaw cliq doctor` run outside the
-   *   gateway process), which is reported as a warning, not a failure.
+   *   gateway process), so the runtime stage reports nothing for this check.
    * See issue #344: `after_receive_record` without a durable surface falls
    * back to the pre-queue blocking behaviour.
    */
@@ -194,7 +194,8 @@ const defaultDeps: CliqDoctorDeps = {
  * Default durable-surface probe (issue #344). Only answers when the ingress
  * runtime was configured in this process (i.e. the doctor runs inside a
  * live gateway): an offline CLI run never calls `configureCliqIngress`, so
- * the surface state is *unknown* rather than absent — reported as a warning.
+ * the surface state is *unknown* rather than absent and the runtime stage
+ * reports nothing for it.
  */
 function probeCliqDurableSurface(): boolean | undefined {
   try {
@@ -666,13 +667,9 @@ function durableSurfaceFinding(
     };
   }
   return {
-    status: "warn",
-    evidence: [
-      "the durable ingress surface state is unknown (offline doctor run outside the gateway process): with ackPolicy=after_receive_record the webhook falls back to the pre-queue blocking behaviour when the runtime lacks runtime.state.openChannelIngressQueue",
-    ],
-    remediation: [
-      "Rerun the doctor inside the running gateway (or check `openclaw status`) to verify that the durable ingress surface is available.",
-    ],
+    status: "skip",
+    evidence: [],
+    remediation: [],
   };
 }
 

@@ -493,15 +493,97 @@ describe("cliq doctor — stage 2 runtime", () => {
     expect(report.outcome).toBe("failed");
   });
 
-  it("warns when the durable surface state is unknown (offline doctor run, issue #344)", async () => {
+  it("reports nothing for an unknown durable surface state (offline doctor run, issue #344, #381)", async () => {
     const report = await runDefault(
       cfgWith(),
       createDeps({ hasDurableSurface: () => undefined }),
     );
     const runtime = stageOf(report, "runtime");
-    expect(runtime.status).toBe("warn");
-    expect(runtime.evidence.join(" ")).toMatch(/unknown \(offline doctor run/);
+    expect(runtime.status).toBe("pass");
+    expect(runtime.boundary).toBeUndefined();
+    expect(runtime.remediation).toEqual([]);
+    expect(runtime.evidence.join(" ")).not.toMatch(/durable/i);
     expect(report.outcome).not.toBe("failed");
+  });
+
+  it("returns healthy with exit 0 offline when recovery is enabled and neither unactionable finding appears (#381)", async () => {
+    const validHandlerScript = [
+      `webhookUrl = "${WEBHOOK_URL}";`,
+      `webhookSecret = "${WEBHOOK_SECRET}";`,
+      'payload.put("handlerSchema", "v6");',
+      'payload.put("eventId", eventId);',
+      'response.put("eventId", eventId);',
+      "delivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];",
+      'if (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)',
+      "{",
+      "    response = Map();",
+      '    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");',
+      "}",
+      "try",
+      "{",
+      "}",
+      "catch (e)",
+      "{",
+      "    response = Map();",
+      '    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");',
+      "}",
+    ].join("\n");
+    const botRecord = {
+      id: "b-2500338000009392001",
+      unique_name: "openclaw-bot",
+      name: "OpenClaw",
+      status: "enabled",
+      scope: "organization",
+      execution_type: "deluge",
+      channel_participation: ["listen_message", "send_message"],
+      handlers: [{ type: "message_handler" }, { type: "mention_handler" }],
+      subscriber_count: 3,
+    };
+    const client = createClient({
+      getGrantedScopes: (grant, scope) => grant === "refresh_token"
+        ? ["ZohoCliq.Channels.UPDATE", "ZohoCliq.Messages.UPDATE", "ZohoCliq.Chats.UPDATE"]
+        : scope === "ZohoCliq.Webhooks.CREATE" ? ["ZohoCliq.Webhooks.CREATE"] : [],
+      listBots: vi.fn(async () => [botRecord]),
+      getBot: vi.fn(async () => botRecord),
+      listBotSubscribers: vi.fn(async () => ({
+        subscribers: [{ user_id: "user-1", name: "Ada" }],
+        complete: true,
+      })),
+      readBotHandlerScript: vi.fn(async () => ({ script: validHandlerScript })),
+    });
+    const report = await runDefault(
+      cfgWith({ replyContextRecovery: { enabled: true } }),
+      createDeps({
+        getClient: () => client,
+        hasDurableSurface: () => undefined,
+      }),
+    );
+    expect(report.outcome).toBe("healthy");
+    expect(report.exitCode).toBe(CLIQ_DOCTOR_EXIT.healthy);
+    const runtime = stageOf(report, "runtime");
+    expect(runtime.status).toBe("pass");
+    expect(runtime.boundary).toBeUndefined();
+    expect(runtime.remediation).toEqual([]);
+    expect(runtime.evidence.join(" ")).not.toMatch(/durable/i);
+    const botHandlers = stageOf(report, "bot_handlers");
+    expect(botHandlers.status).toBe("pass");
+    expect(botHandlers.boundary).toBeUndefined();
+    expect(botHandlers.remediation).toEqual([]);
+    const rendered = formatCliqDoctorReport(report).join("\n");
+    expect(rendered).not.toMatch(/\[WARN\]/);
+    expect(rendered).not.toMatch(/isolated test bot|real-client check|real Cliq client/i);
+    expect(Object.keys(report).sort()).toEqual([
+      "accountId",
+      "command",
+      "completedAt",
+      "exitCode",
+      "mode",
+      "outcome",
+      "readOnly",
+      "schemaVersion",
+      "stages",
+      "startedAt",
+    ]);
   });
 
   it("passes the runtime stage with a durable surface and names it as evidence (issue #344)", async () => {
