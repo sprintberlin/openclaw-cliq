@@ -939,10 +939,13 @@ async function buildBotStage(
       result.status === "fail" ? "zoho_bot_or_handler" : undefined,
     );
   } catch (err) {
+    const idEvidence = formatCliqInboundIdObservation(
+      readCliqInboundIdObservation({ accountId: account.accountId }),
+    );
     return stage(
       "bot_handlers",
       "fail",
-      [safeError(err, values)],
+      [safeError(err, values), idEvidence],
       ["Verify Bots.READ access, inspect Message/Mention handlers read-only, and compare their URL and secret with the loaded config."],
       "zoho_bot_or_handler",
     );

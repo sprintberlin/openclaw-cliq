@@ -37,6 +37,13 @@ import {
   formatCliqInboundSkip,
   isCliqHistoryReadErrorKind,
 } from "./inbound-outcome.js";
+import {
+  extractCliqMessageDetailsDiagnostics,
+  formatCliqInboundEventDiag,
+  resolveCliqAckReactionDecision,
+  type CliqAckReactionOutcome,
+  type CliqMessageDetailsDiagnostics,
+} from "./inbound-diagnostics.js";
 import { getCliqDefaultLogger } from "./logger.js";
 import { renderCliqProgressDraftText } from "./progress-render.js";
 import { startThinkingAnimation, type ThinkingAnimation } from "./thinking-animate.js";
@@ -545,6 +552,8 @@ export interface ParsedCliqInbound {
   nativeMessageId?: string;
   /** Which payload field yielded `nativeMessageId`, or `"none"`. */
   nativeMessageIdSource?: CliqNativeMessageIdSource;
+  /** Value-free presence and top-level key names of `message_details` (issue #392). */
+  messageDetailsDiag?: CliqMessageDetailsDiagnostics;
   handler: string;
 }
 
@@ -944,6 +953,7 @@ export function parseCliqWebhookPayload(
       ? payload.data.message
       : undefined;
   const messageDetailsObj = parseJsonObjectIfString(payload.message_details);
+  const messageDetailsDiag = extractCliqMessageDetailsDiagnostics(payload.message_details);
 
   // Participation Handler payload unwrapping (issue #279):
   // When Zoho calls the participation_handler, it delivers `operation`
@@ -1205,6 +1215,7 @@ export function parseCliqWebhookPayload(
     handlerSchemaVersion: payload.handlerSchema,
     nativeMessageId: nativeIdInfo.id || undefined,
     nativeMessageIdSource: nativeIdInfo.source,
+    messageDetailsDiag,
     handler,
   };
 }
@@ -2269,15 +2280,16 @@ export async function dispatchCliqInbound(params: {
     cfg as unknown as { messages?: { ackReactionScope?: unknown } }
   ).messages?.ackReactionScope;
   let ackReactionSent = false;
-  if (
-    ackReactionEmoji &&
-    parsed.nativeMessageId &&
-    parsed.chatId.trim() &&
-    account.refreshToken &&
-    typeof client.addMessageReaction === "function" &&
-    !isAbort &&
-    !isLikelyRedelivery &&
-    shouldSendCliqAckReaction({
+  let ackOutcome: CliqAckReactionOutcome;
+  const ackDecision = resolveCliqAckReactionDecision({
+    emoji: ackReactionEmoji,
+    isAbort,
+    isLikelyRedelivery,
+    hasNativeMessageId: Boolean(parsed.nativeMessageId),
+    hasChatId: Boolean(parsed.chatId.trim()),
+    hasRefreshToken: Boolean(account.refreshToken),
+    canAddReaction: typeof client.addMessageReaction === "function",
+    scopeAllowed: shouldSendCliqAckReaction({
       scope: typeof ackReactionScope === "string" ? ackReactionScope : undefined,
       isDirect: !parsed.isGroup,
       isGroup: parsed.isGroup,
@@ -2286,20 +2298,37 @@ export async function dispatchCliqInbound(params: {
         : false,
       isReplyToBot: parsed.isGroup ? isReplyToBot(parsed, account) : false,
       unmentionedPlaceholderAdmitted,
-    })
-  ) {
+    }),
+  });
+  if (ackDecision.attempt) {
     try {
-      const ok = await client.addMessageReaction({
+      const ok = await client.addMessageReaction!({
         chatId: parsed.chatId.trim(),
-        messageId: parsed.nativeMessageId,
+        messageId: parsed.nativeMessageId!,
         emoji: ackReactionEmoji,
       });
       ackReactionSent = ok === true;
+      ackOutcome = ackReactionSent ? { status: "sent" } : { status: "failed" };
     } catch (err) {
       ackReactionSent = false;
+      ackOutcome = { status: "failed" };
       onError?.(err, { kind: "ack-reaction" });
     }
+  } else {
+    ackOutcome = { status: "skipped", reason: ackDecision.reason };
   }
+  getCliqDefaultLogger()?.info?.(
+    formatCliqInboundEventDiag({
+      handler: parsed.handler,
+      handlerSchema: parsed.handlerSchema,
+      handlerSchemaVersion: parsed.handlerSchemaVersion,
+      chatType: peerKind,
+      nativeMessageIdSource: parsed.nativeMessageIdSource,
+      hasNativeId: Boolean(parsed.nativeMessageId),
+      messageDetails: parsed.messageDetailsDiag,
+      ack: ackOutcome,
+    }),
+  );
   if (
     !ackReactionSent &&
     (account.thinking?.mode === "placeholder" ||
