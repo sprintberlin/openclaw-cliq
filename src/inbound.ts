@@ -1292,11 +1292,14 @@ export function cliqUnmentionedPlaceholderAdmitted(
  * `💭 …` placeholder only under `thinking.unmentioned: "allowlist"`, #311),
  * this enables Core's progress-draft compositor by default for trusted
  * HUMAN senders: on `allowFrom` (incl. `*`), the SDK allow-from store, or
- * pairing-approved. Nothing is posted while the model may still emit an
- * immediate `NO_REPLY`; the draft is created only once Core emits a progress
- * update past its start gate and is edited in place into the final reply.
- * Bot senders (`botId` / `botName` / `ownSenderIds` / `selfSenderIds`) and
- * unlisted senders never qualify (#283 / #285 ping-pong guard).
+ * pairing-approved. Combined with `deferUntilCommitment: true`, screening
+ * stays completely silent — tool calls, non-preamble items, and reasoning
+ * alone never post anything. The draft is created only on the first
+ * answer-directed commitment event (plan, approval, command output, patch
+ * summary, narration, or complete preamble) and is edited in place into the
+ * final reply. Bot senders (`botId` / `botName` / `ownSenderIds` /
+ * `selfSenderIds`) and unlisted senders never qualify (#283 / #285 ping-pong
+ * guard).
  */
 export function cliqUnmentionedProgressAdmitted(
   parsed: ParsedCliqInbound,
@@ -2256,6 +2259,13 @@ export async function dispatchCliqInbound(params: {
     mode: account.streaming.mode,
     entry: { streaming: account.streaming },
     seed: `${account.accountId ?? "default"}:${route.sessionKey}:${parsed.messageId}`,
+    // Issue #382: on unmentioned always-on turns with no eager placeholder,
+    // keep screening completely silent — tool calls, non-preamble items, and
+    // reasoning alone never start the draft. Create the draft only on the
+    // first answer-directed commitment event (plan, approval, command output,
+    // patch summary, narration, or complete preamble).
+    deferUntilCommitment:
+      isUnmentionedGroupTurn && !initialDraft && unmentionedProgressAdmitted,
     active:
       account.thinking?.mode !== "card" &&
       (Boolean(initialDraft) ||
@@ -2263,9 +2273,10 @@ export async function dispatchCliqInbound(params: {
         // group turn in progress mode would create its own draft message —
         // the same visible artifact the placeholder gate just removed.
         // Issue #382: for trusted human senders on v3 channel posts, activate
-        // the progress compositor lazily without posting an eager placeholder;
-        // immediate NO_REPLY turns post nothing, while a real turn's progress
-        // draft is created on demand and edited in place into the final reply.
+        // the progress compositor with `deferUntilCommitment` (no eager
+        // placeholder): screening stays completely silent even across tool
+        // calls, while the first answer-directed commitment event creates the
+        // draft and edits it in place into the final reply.
         ((!isUnmentionedGroupTurn ||
           unmentionedPlaceholderAdmitted ||
           unmentionedProgressAdmitted) &&

@@ -15,6 +15,7 @@ function makeController(params?: {
   seed?: string;
   reasoningVisible?: boolean;
   active?: boolean;
+  deferUntilCommitment?: boolean;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
 }) {
@@ -31,6 +32,7 @@ function makeController(params?: {
     seed: params?.seed ?? "cliq:default:u1",
     update: sink,
     active: params?.active,
+    deferUntilCommitment: params?.deferUntilCommitment,
     onPartialReply: async () => {
       updates.push({ text: "this must not replace the draft" });
     },
@@ -314,5 +316,136 @@ describe("createCliqProgressDraftController (issue #208)", () => {
       vi.doUnmock("openclaw/plugin-sdk/channel-outbound");
       vi.resetModules();
     }
+  });
+});
+
+describe("createCliqProgressDraftController — deferUntilCommitment (#382)", () => {
+  it("keeps screening silent across tool calls, items, reasoning, and non-committing signals", async () => {
+    vi.useFakeTimers();
+    const { controller, updates } = makeController({
+      deferUntilCommitment: true,
+      reasoningVisible: true,
+    });
+    const options = controller.buildReplyOptions();
+    expect(options.suppressDefaultToolProgressMessages).toBe(true);
+
+    await options.onToolStart?.({ name: "history_read", args: { limit: 20 } });
+    await options.onItemEvent?.({ kind: "tool", name: "read", title: "context.md" });
+    await options.onReasoningStream?.({ text: "deciding whether to answer" });
+    await options.onPlanUpdate?.({ phase: "update", steps: [], explanation: "" });
+    await options.onApprovalEvent?.({ phase: "resolved", approvalId: "a-1" } as never);
+    await options.onCommandOutput?.({ phase: "start", name: "exec", title: "ls" } as never);
+    await options.onPatchSummary?.({ phase: "start", name: "apply_patch", added: [] } as never);
+    await options.onItemEvent?.({
+      kind: "preamble",
+      phase: "start",
+      itemId: "pre-1",
+      progressText: "Drafting",
+    });
+    await options.onItemEvent?.({
+      kind: "preamble",
+      phase: "end",
+      itemId: "pre-1",
+      progressText: "NO_REPLY",
+    });
+    await options.onNarrationUpdate?.({ text: "NO_REPLY" });
+    await controller.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(updates).toEqual([]);
+    expect(controller.hasStarted).toBe(false);
+  });
+
+  it("commits on narration and then forwards subsequent tool calls to the same draft", async () => {
+    const { controller, updates } = makeController({ deferUntilCommitment: true });
+    const options = controller.buildReplyOptions();
+
+    await options.onToolStart?.({ name: "history_read" });
+    expect(updates).toEqual([]);
+
+    await options.onNarrationUpdate?.({ text: "Preparing the answer" });
+    expect(controller.hasStarted).toBe(true);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.text).toContain("Preparing the answer");
+
+    await options.onToolStart?.({ name: "exec", args: { cmd: "git status" } });
+    expect(updates.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it.each([
+    [
+      "plan",
+      async (opts: ReturnType<ReturnType<typeof makeController>["controller"]["buildReplyOptions"]>) => {
+        await opts.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Answering question",
+          steps: [{ step: "Collect facts", status: "in_progress" }],
+        });
+      },
+    ],
+    [
+      "approval",
+      async (opts: ReturnType<ReturnType<typeof makeController>["controller"]["buildReplyOptions"]>) => {
+        await opts.onApprovalEvent?.({
+          phase: "requested",
+          title: "approval requested",
+          command: "echo ok",
+        });
+      },
+    ],
+    [
+      "command output",
+      async (opts: ReturnType<ReturnType<typeof makeController>["controller"]["buildReplyOptions"]>) => {
+        await opts.onCommandOutput?.({
+          phase: "end",
+          name: "exec",
+          title: "ls",
+          exitCode: 0,
+        });
+      },
+    ],
+    [
+      "patch summary",
+      async (opts: ReturnType<ReturnType<typeof makeController>["controller"]["buildReplyOptions"]>) => {
+        await opts.onPatchSummary?.({
+          phase: "end",
+          name: "apply_patch",
+          added: ["src/a.ts"],
+        });
+      },
+    ],
+    [
+      "complete preamble",
+      async (opts: ReturnType<ReturnType<typeof makeController>["controller"]["buildReplyOptions"]>) => {
+        await opts.onItemEvent?.({
+          kind: "preamble",
+          phase: "end",
+          itemId: "pre-1",
+          progressText: "Summarizing results",
+        });
+      },
+    ],
+  ])("commits and starts the draft on %s", async (_label, emit) => {
+    const { controller, updates } = makeController({ deferUntilCommitment: true });
+    const options = controller.buildReplyOptions();
+    await emit(options);
+    expect(controller.hasStarted).toBe(true);
+    expect(updates.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("resets back to screening phase when a queued followup is admitted", async () => {
+    vi.useFakeTimers();
+    const { controller, updates } = makeController({ deferUntilCommitment: true });
+    const options = controller.buildReplyOptions();
+
+    await options.onNarrationUpdate?.({ text: "Answering first" });
+    expect(updates).toHaveLength(1);
+    controller.markFinalReplyStarted();
+    controller.markFinalReplyDelivered();
+
+    await options.onQueuedFollowupAdmitted?.();
+    await options.onToolStart?.({ name: "history_read" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(updates).toHaveLength(1);
   });
 });

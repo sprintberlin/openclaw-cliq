@@ -33,6 +33,16 @@ export interface CliqProgressDraftControllerOptions {
   update: CliqProgressDraftSink;
   deleteCurrent?: CompositorParams["deleteCurrent"];
   active?: boolean;
+  /**
+   * When true (unmentioned always-on channel turns without an eager
+   * placeholder, issue #382), stay completely silent during the model's
+   * screening phase: tool calls, non-preamble items, and reasoning streams
+   * alone do NOT start the draft timer or post anything. The draft is created
+   * only on the first answer-directed commitment event (plan, approval,
+   * command output, patch summary, narration, or complete preamble); once
+   * committed, subsequent tool/item/reasoning events update that same draft.
+   */
+  deferUntilCommitment?: boolean;
   onPartialReply?: GetReplyOptions["onPartialReply"];
   reasoningVisible?: boolean;
   setTimeoutFn?: typeof setTimeout;
@@ -76,11 +86,18 @@ export interface CliqProgressDraftController {
   cancel(): void;
 }
 
+function isSilentReplyToken(text: string): boolean {
+  const normalized = text.trim().toUpperCase();
+  return normalized === "NO_REPLY" || "NO_REPLY".startsWith(normalized);
+}
+
 export function createCliqProgressDraftController(
   options: CliqProgressDraftControllerOptions,
 ): CliqProgressDraftController {
   const progressMode = options.mode === "progress";
   const progressActive = progressMode && options.active !== false;
+  const deferUntilCommitment = progressActive && options.deferUntilCommitment === true;
+  let committed = !deferUntilCommitment;
   let verboseProgressActive = () => false;
   let finalReplyStarted = false;
   let finalReplyDelivered = false;
@@ -89,9 +106,22 @@ export function createCliqProgressDraftController(
 
   const canPushProgress = () =>
     progressActive &&
+    committed &&
     !verboseProgressActive() &&
     !finalReplyStarted &&
     !finalReplyDelivered;
+
+  const canCommitProgress = () =>
+    progressActive &&
+    !verboseProgressActive() &&
+    !finalReplyStarted &&
+    !finalReplyDelivered;
+
+  const ensureDraftStartedAfterCommit = async () => {
+    if (deferUntilCommitment && !compositor.hasStarted && canPushProgress()) {
+      await compositor.start();
+    }
+  };
 
   const compositorParams: CompositorParamsCompat = {
     entry: options.entry,
@@ -118,16 +148,27 @@ export function createCliqProgressDraftController(
     canPushProgress() ? await compositor.pushToolEvent(payload) : false;
 
   const pushItemEvent = async (payload: ItemEventPayload) => {
-    if (!canPushProgress()) return false;
-    if (payload.kind !== "preamble") return await compositor.pushItemEvent(payload);
+    if (payload.kind !== "preamble") {
+      return canPushProgress() ? await compositor.pushItemEvent(payload) : false;
+    }
     // Match Core 2026.10.x `isCompleteAgentPreamble`: skip incomplete streaming
     // preamble updates while preserving empty-text retraction and phase-less/end events.
+    const trimmed = payload.progressText?.trim() ?? "";
     if (
-      payload.progressText?.trim() &&
+      trimmed &&
       (payload.phase === "start" || payload.phase === "update")
     ) {
       return false;
     }
+    if (!committed) {
+      // An empty preamble (retraction) or NO_REPLY token never commits an
+      // unmentioned always-on turn out of screening (#382).
+      if (!canCommitProgress() || !trimmed || isSilentReplyToken(trimmed)) {
+        return false;
+      }
+      committed = true;
+    }
+    if (!canPushProgress()) return false;
     let rendered = await compositor.pushPreambleHeadline(payload.progressText, {
       itemId: payload.itemId,
     });
@@ -137,24 +178,60 @@ export function createCliqProgressDraftController(
           itemId: payload.itemId,
         })) || rendered;
     }
+    await ensureDraftStartedAfterCommit();
     return rendered;
   };
 
   const pushPlanUpdate = async (payload: PlanUpdatePayload) => {
-    if (!canPushProgress() || payload.phase !== "update") return false;
+    if (payload.phase !== "update") return false;
+    const hasPlanContent =
+      (Array.isArray(payload.steps) && payload.steps.length > 0) ||
+      Boolean(payload.explanation?.trim());
+    if (!committed) {
+      if (!canCommitProgress() || !hasPlanContent) return false;
+      committed = true;
+    }
+    if (!canPushProgress()) return false;
     return await compositor.pushPlanProgress(payload.steps as AgentPlanStep[] | undefined, {
       explanation: payload.explanation,
     });
   };
 
-  const pushApprovalEvent = async (payload: ApprovalEventPayload) =>
-    canPushProgress() ? await compositor.pushApprovalEvent(payload) : false;
+  const pushApprovalEvent = async (payload: ApprovalEventPayload) => {
+    if (payload.phase !== "requested") return false;
+    if (!committed) {
+      if (!canCommitProgress()) return false;
+      committed = true;
+    }
+    if (!canPushProgress()) return false;
+    const rendered = await compositor.pushApprovalEvent(payload);
+    await ensureDraftStartedAfterCommit();
+    return rendered;
+  };
 
-  const pushCommandOutput = async (payload: CommandOutputPayload) =>
-    canPushProgress() ? await compositor.pushCommandOutputEvent(payload) : false;
+  const pushCommandOutput = async (payload: CommandOutputPayload) => {
+    if (payload.phase !== "end") return false;
+    if (!committed) {
+      if (!canCommitProgress()) return false;
+      committed = true;
+    }
+    if (!canPushProgress()) return false;
+    const rendered = await compositor.pushCommandOutputEvent(payload);
+    await ensureDraftStartedAfterCommit();
+    return rendered;
+  };
 
-  const pushPatchSummary = async (payload: PatchSummaryPayload) =>
-    canPushProgress() ? await compositor.pushPatchEvent(payload) : false;
+  const pushPatchSummary = async (payload: PatchSummaryPayload) => {
+    if (payload.phase !== "end") return false;
+    if (!committed) {
+      if (!canCommitProgress()) return false;
+      committed = true;
+    }
+    if (!canPushProgress()) return false;
+    const rendered = await compositor.pushPatchEvent(payload);
+    await ensureDraftStartedAfterCommit();
+    return rendered;
+  };
 
   const pushReasoning = async (payload: ReasoningStreamPayload) => {
     if (!canPushProgress() || options.reasoningVisible !== true) return false;
@@ -194,7 +271,14 @@ export function createCliqProgressDraftController(
     onPatchSummary: progressMode ? pushPatchSummary : undefined,
     onNarrationUpdate: narrationEnabled
       ? async (payload) => {
-          if (canPushProgress()) await compositor.pushNarrationProgress(payload.text);
+          const text = payload.text?.trim() ?? "";
+          if (!committed) {
+            if (!canCommitProgress() || !text || isSilentReplyToken(text)) return;
+            committed = true;
+          }
+          if (!canPushProgress()) return;
+          await compositor.pushNarrationProgress(payload.text);
+          await ensureDraftStartedAfterCommit();
         }
       : undefined,
     onProgressNarratorLifecycle: narrationEnabled
@@ -206,6 +290,7 @@ export function createCliqProgressDraftController(
       ? () => {
           finalReplyStarted = false;
           finalReplyDelivered = false;
+          committed = !deferUntilCommitment;
           if (compositor.beginNewTurn({ force: true })) narratorLifecycle?.beginTurn();
         }
       : undefined,
@@ -230,6 +315,7 @@ export function createCliqProgressDraftController(
     buildReplyOptions,
     getSnapshot: () => compositor.getSnapshot(),
     start: async () => {
+      if (deferUntilCommitment && !committed) return;
       await compositor.start();
     },
     markFinalReplyStarted: () => {
@@ -246,6 +332,7 @@ export function createCliqProgressDraftController(
     beginNewTurn: () => {
       finalReplyStarted = false;
       finalReplyDelivered = false;
+      committed = !deferUntilCommitment;
       const began = compositor.beginNewTurn({ force: true });
       if (began) narratorLifecycle?.beginTurn();
       return began;
