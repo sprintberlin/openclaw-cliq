@@ -204,7 +204,7 @@ jobs:
             for evidence in \
               'OK: second turn was deferred to the active run while latched:' \
               'OK: both latched same-session replies delivered exactly once' \
-              'OK: no consumer-is-closed/mailbox loop and no presentation cleanup errors (placeholder deletes refused:' \
+              'OK: no consumer-is-closed/mailbox loop and no presentation cleanup errors (no redundant placeholder delete attempted)' \
               'OK: a later message on the same session was answered exactly once with no mailbox loop; every 351 event is completed in the durable queue with nothing pending or claimed'; do
               if ! grep -Fq "$evidence" "$smoke_log"; then
                 echo "::error::$COMPAT_OPENCLAW_VERSION smoke omitted required evidence: $evidence"
