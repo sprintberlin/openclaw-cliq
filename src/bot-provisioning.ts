@@ -5,6 +5,7 @@ import {
   fingerprintCliqSecret,
   hasDelugeMultipartFiles,
   hasCliqDeliveryFailureFallback,
+  hasCliqFullPayloadForwarding,
   type CliqInboundHandlerType,
 } from "./handler-consistency.js";
 import {
@@ -164,6 +165,11 @@ export function buildCliqHandlerScript(params: {
       '    payload.put("handler", "participation");',
       `    payload.put("${CLIQ_HANDLER_SCHEMA_FIELD}", "${CLIQ_HANDLER_SCHEMA_VERSION}");`,
       '    payload.put("message", data.get("message"));',
+      '    if (data.get("time") != null)',
+      "    {",
+      '        payload.put("time", data.get("time"));',
+      "    }",
+      '    payload.put("data", data);',
       '    payload.put("user", user);',
       '    payload.put("chat", chat);',
       '    eventId = zoho.currenttime.toString("yyyyMMddHHmmss") + "-" + randomNumber(100000,999999) + randomNumber(100000,999999);',
@@ -220,10 +226,68 @@ export function buildCliqHandlerScript(params: {
       "",
     ].join("\n");
   }
+  const extendedAttributes =
+    params.handlerType === "message_handler"
+      ? [
+          "if (message_details != null)",
+          "{",
+          '    payload.put("message_details", message_details);',
+          "}",
+          "if (mentions != null)",
+          "{",
+          '    payload.put("mentions", mentions);',
+          "}",
+          "if (links != null)",
+          "{",
+          '    payload.put("links", links);',
+          "}",
+          "if (location != null)",
+          "{",
+          '    payload.put("location", location);',
+          "}",
+        ].join("\n")
+      : [
+          "if (message_details != null)",
+          "{",
+          '    payload.put("message_details", message_details);',
+          "}",
+          "if (mentions != null)",
+          "{",
+          '    payload.put("mentions", mentions);',
+          "}",
+          "if (location != null)",
+          "{",
+          '    payload.put("location", location);',
+          "}",
+        ].join("\n");
   const attachments =
     params.handlerType === "message_handler"
       ? 'if (attachments != null)\n{\n    attachmentNames = List();\n    for each attachment in attachments\n    {\n        attachmentNames.add(attachment.getFileName());\n    }\n    payload.put("attachments", attachmentNames);\n}\n'
       : "";
+  const multipartMessageDetailsParts = [
+    "    if (message_details != null)",
+    "    {",
+    '        if (message_details.get("time") != null)',
+    "        {",
+    "            partMessageTime = Map();",
+    '            partMessageTime.put("stringPart", "true");',
+    '            partMessageTime.put("paramName", "messageTime");',
+    '            partMessageTime.put("content", "" + message_details.get("time"));',
+    "            requestFiles.add(partMessageTime);",
+    "        }",
+    '        if (message_details.get("message") != null)',
+    "        {",
+    '            if (message_details.get("message").get("id") != null)',
+    "            {",
+    "                partMessageId = Map();",
+    '                partMessageId.put("stringPart", "true");',
+    '                partMessageId.put("paramName", "messageId");',
+    '                partMessageId.put("content", "" + message_details.get("message").get("id"));',
+    "                requestFiles.add(partMessageId);",
+    "            }",
+    "        }",
+    "    }",
+  ];
   const requestPayload =
     params.handlerType === "message_handler"
       ? [
@@ -300,6 +364,7 @@ export function buildCliqHandlerScript(params: {
           '        partChatType.put("content", "" + chat.get("type"));',
           "        requestFiles.add(partChatType);",
           "    }",
+          ...multipartMessageDetailsParts,
           "    for each attachment in attachmentFiles",
           "    {",
           "        requestFiles.add(attachment);",
@@ -344,6 +409,7 @@ export function buildCliqHandlerScript(params: {
     'payload.put("message", message);',
     'payload.put("user", user);',
     'payload.put("chat", chat);',
+    extendedAttributes,
     'eventId = zoho.currenttime.toString("yyyyMMddHHmmss") + "-" + randomNumber(100000,999999) + randomNumber(100000,999999);',
     'payload.put("eventId", eventId);',
     attachments,
@@ -555,7 +621,16 @@ function classifyHandler(params: {
       type: params.type,
       action: "repair",
       conflict: "stale_script",
-      reason: `${name} lacks the v6 webhook status/exception fallback, so a rejected or unreachable webhook leaves the user in silence. Run the confirmation-gated handler repair; a plugin upgrade or gateway restart does not update Zoho's stored script`,
+      reason: `${name} lacks the webhook status/exception fallback, so a rejected or unreachable webhook leaves the user in silence. Run the confirmation-gated handler repair; a plugin upgrade or gateway restart does not update Zoho's stored script`,
+      requiresConfirmation: true,
+    };
+  }
+  if (!hasCliqFullPayloadForwarding(read.script, params.type)) {
+    return {
+      type: params.type,
+      action: "repair",
+      conflict: "stale_script",
+      reason: `${name} does not forward the full ${CLIQ_HANDLER_SCHEMA_VERSION} handler payload (message_details for Message/Mention; data and time for Participation). Run the confirmation-gated handler repair; a plugin upgrade or gateway restart does not update Zoho's stored script`,
       requiresConfirmation: true,
     };
   }
@@ -765,7 +840,8 @@ export async function applyCliqHandlerProvisioning(params: {
       sameWebhookUrl(storedUrl, url) &&
       storedSecret === secret &&
       storedSchema === CLIQ_HANDLER_SCHEMA_VERSION &&
-      (readBack.script ? hasCliqDeliveryFailureFallback(readBack.script, item.type) : false);
+      (readBack.script ? hasCliqDeliveryFailureFallback(readBack.script, item.type) : false) &&
+      (readBack.script ? hasCliqFullPayloadForwarding(readBack.script, item.type) : false);
     results.push({
       type: item.type,
       outcome,

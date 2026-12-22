@@ -39,6 +39,10 @@ import {
   getCliqIngressDispatchContext,
   getCliqIngressMonitorRegistry,
 } from "./ingress-runtime.js";
+import {
+  formatCliqInboundIdObservation,
+  readCliqInboundIdObservation,
+} from "./inbound-id-store.js";
 
 export const CLIQ_DOCTOR_SCHEMA_VERSION = 2 as const;
 export const CLIQ_DOCTOR_EXIT = {
@@ -844,6 +848,29 @@ async function buildCapabilitiesStage(
       `${unprobeableOptional.length} optional capabilities have no safe read-only API probe and were not exercised: ${unprobeableOptional.map((capability) => capability.id).join(", ")}`,
     );
   }
+  const reactionsCap = CLIQ_CAPABILITIES.find((capability) => capability.id === "reactions");
+  if (reactionsCap) {
+    if (!account.refreshToken) {
+      evidence.push(
+        `reactions=unavailable (no refreshToken configured; ack reactions require ${reactionsCap.scope} on a user-context refresh token)`,
+      );
+    } else {
+      const granted = await readGrantedScopes(client, reactionsCap, true);
+      if (!granted) {
+        evidence.push(
+          `reactions=unverified (Zoho did not report scopes for the refresh_token token; no safe read-only probe exists for ${reactionsCap.scope})`,
+        );
+      } else if (granted.includes(reactionsCap.scope)) {
+        evidence.push(
+          `reactions=granted (${reactionsCap.scope} is in the scope set Zoho reported for the refresh_token token; add-only, not exercised by a live reaction)`,
+        );
+      } else {
+        evidence.push(
+          `reactions=missing_scope (${reactionsCap.scope} is missing from the scope set Zoho reported for the refresh_token token; ack reactions fall back to the thinking placeholder)`,
+        );
+      }
+    }
+  }
   for (const capability of scopeReportedOnly) {
     // Never `pass`: Zoho issues tokens that echo a scope the API later
     // rejects (learning 070), and the only real proof would create a bot.
@@ -884,17 +911,30 @@ async function buildBotStage(
       : undefined
   );
   if (!inspectBot) {
-    return skipped(
+    const idEvidence = formatCliqInboundIdObservation(
+      readCliqInboundIdObservation({ accountId: account.accountId }),
+    );
+    return stage(
       "bot_handlers",
-      "bot/handler inspection subsystem is unavailable; bot existence, active state, visibility, handler URL, JSON transport, and Zoho-held webhook-secret equality were not guessed",
+      "skipped",
+      [
+        "bot/handler inspection subsystem is unavailable; bot existence, active state, visibility, handler URL, JSON transport, and Zoho-held webhook-secret equality were not guessed",
+        idEvidence,
+      ],
     );
   }
   try {
     const result = await inspectBot({ account, publicWebhookUrl });
+    const idEvidence = formatCliqInboundIdObservation(
+      readCliqInboundIdObservation({ accountId: account.accountId }),
+    );
     return stage(
       "bot_handlers",
       result.status,
-      result.evidence.map((item) => redactCliqDoctorText(item, values)),
+      [
+        ...result.evidence.map((item) => redactCliqDoctorText(item, values)),
+        idEvidence,
+      ],
       result.remediation?.map((item) => redactCliqDoctorText(item, values)) ?? [],
       result.status === "fail" ? "zoho_bot_or_handler" : undefined,
     );

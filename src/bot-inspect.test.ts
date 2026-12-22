@@ -39,7 +39,7 @@ function botRecord(overrides: Partial<CliqBotRecord> = {}): CliqBotRecord {
 function handlerScript(
   secret: string,
   url = "https://cliq.example.com/cliq/webhook",
-  extra = 'payload.put("handlerSchema", "v6");\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}',
+  extra = 'payload.put("handlerSchema", "v7");\npayload.put("message_details", message_details);\npayload.put("data", data);\npayload.put("time", data.get("time"));\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}',
 ): string {
   return [
     'webhookUrl = "' + url + '";',
@@ -160,7 +160,7 @@ describe("inspectCliqBot — reply/forward context via history recovery", () => 
     const declaredScript = handlerScript(
       WEBHOOK_SECRET,
       url,
-      'payload.put("handlerSchema", "v6");\npayload.put("eventId", eventId);\npayload.put("reply_to", reply_to);\npayload.put("forwarded_message", forwarded_message);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}',
+      'payload.put("handlerSchema", "v7");\npayload.put("message_details", message_details);\npayload.put("data", data);\npayload.put("time", data.get("time"));\npayload.put("eventId", eventId);\npayload.put("reply_to", reply_to);\npayload.put("forwarded_message", forwarded_message);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}',
     );
     const result = await inspectCliqBot({
       account: account(),

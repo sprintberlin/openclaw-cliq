@@ -505,6 +505,14 @@ export interface CliqChannelConfig {
    */
   reactions?: CliqReactionGuidanceConfig;
   /**
+   * Emoji (unicode or Zomoji shortcode) added as an acknowledgement reaction
+   * to the user's inbound message at turn start when a native Cliq message id
+   * and a usable refresh token (`ZohoCliq.messageactions.CREATE`) are
+   * available (issue #390). Defaults to {@link DEFAULT_CLIQ_ACK_REACTION}
+   * (`"👀"`). Set to `""` to disable.
+   */
+  ackReaction?: string;
+  /**
     * Instant acknowledgement / "thinking" placeholder. When `mode === "placeholder"`
     * (or `"card"`) and a `refreshToken` is configured, the inbound path posts
     * a lightweight placeholder immediately, then the first `deliver` edits
@@ -717,6 +725,8 @@ export type CliqThinkingConfig = {
 };
 
 /** Default placeholder text posted when `thinking.mode === "placeholder"`. */
+/** Default instant-acknowledgement reaction emoji (issue #390). */
+export const DEFAULT_CLIQ_ACK_REACTION = "👀";
 export const DEFAULT_CLIQ_THINKING_TEXT = "💭 …";
 
 /** Default title for a `thinking.mode === "card"` status card ("generating" phase). */
@@ -933,6 +943,11 @@ export interface ResolvedCliqAccount {
    */
   apiVersion?: CliqApiVersionConfig;
   /**
+   * Resolved ack-reaction emoji (`channels.cliq.ackReaction`). Defaults to
+   * {@link DEFAULT_CLIQ_ACK_REACTION}; `""` disables ack reactions.
+   */
+  ackReaction?: string;
+  /**
    * Resolved instant-acknowledgement config. `mode` defaults to `"placeholder"`; `text`
    * defaults to {@link DEFAULT_CLIQ_THINKING_TEXT} when `mode === "placeholder"`
    * and to {@link DEFAULT_CLIQ_THINKING_CARD_TEXT} when `mode === "card"`.
@@ -1066,6 +1081,10 @@ export function resolveCliqConfig(
     apiBase: section?.apiBase || undefined,
     oauthBase: section?.oauthBase || undefined,
     apiVersion: normalizeCliqApiVersionConfig(section?.apiVersion),
+    ackReaction:
+      typeof section?.ackReaction === "string"
+        ? section.ackReaction.trim()
+        : DEFAULT_CLIQ_ACK_REACTION,
     thinking: {
       mode: section?.thinking?.mode === "off"
         ? "off"

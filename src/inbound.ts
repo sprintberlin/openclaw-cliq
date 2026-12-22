@@ -218,6 +218,25 @@ export interface CliqWebhookPayload {
   handlerSchema?: string;
   eventId?: string;
   event_id?: string;
+  /**
+   * Extended message metadata forwarded by v7 Message/Mention handlers
+   * (issue #390). Zoho documents `time` and `message.{id,type,text,...}`.
+   */
+  message_details?:
+    | string
+    | {
+        time?: string | number;
+        message?: {
+          id?: string;
+          text?: string;
+          type?: string;
+          time?: string | number;
+          [key: string]: unknown;
+        };
+        [key: string]: unknown;
+      };
+  /** Top-level event timestamp (e.g. Participation handler `data.time`). */
+  time?: string | number;
   message?:
     | string
     | {
@@ -518,8 +537,22 @@ export interface ParsedCliqInbound {
   handlerSchema?: CliqHandlerSchemaCompatibility;
   /** Raw marker retained only for the value-safe once-per-version route warning. */
   handlerSchemaVersion?: string;
+  /**
+   * Native Zoho Cliq message id extracted from forwarded payload fields
+   * (`message_details.message.id`, `message.id`, or `data.message.id`).
+   * Absent when no native id was present — never an `evt:` or `syn:` id.
+   */
+  nativeMessageId?: string;
+  /** Which payload field yielded `nativeMessageId`, or `"none"`. */
+  nativeMessageIdSource?: CliqNativeMessageIdSource;
   handler: string;
 }
+
+export type CliqNativeMessageIdSource =
+  | "message_details.message.id"
+  | "message.id"
+  | "data.message.id"
+  | "none";
 
 interface ExtractedCliqMessage {
   text: string;
@@ -721,6 +754,89 @@ function buildUserName(user: NonNullable<CliqWebhookPayload["user"]>): string {
  */
 const CLIQ_EVENT_ID_PREFIX = "evt:";
 
+/**
+ * Normalize a platform-supplied native Cliq message id. Rejects empty strings
+ * and synthetic/event prefixes so an `evt:` / `syn:` identity can never be
+ * mistaken for a real reaction target. Decodes a URL-encoded id once (e.g.
+ * `%20` → space) matching `parseCliqMessageRef`.
+ */
+function normalizeNativeMessageId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("evt:") || trimmed.startsWith("syn:")) return "";
+  let decoded = trimmed;
+  if (trimmed.includes("%")) {
+    try {
+      decoded = decodeURIComponent(trimmed);
+    } catch {
+      decoded = trimmed;
+    }
+  }
+  const value = decoded.trim();
+  if (!value || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) return "";
+  if (value.startsWith("evt:") || value.startsWith("syn:")) return "";
+  return value;
+}
+
+function normalizePayloadTime(raw: unknown): string {
+  if (typeof raw === "string") return raw.trim();
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    try {
+      return new Date(ms).toISOString();
+    } catch {
+      return String(raw);
+    }
+  }
+  return "";
+}
+
+function parseJsonObjectIfString(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === "string" && value.trimStart().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function extractNativeMessageId(params: {
+  messageDetails?: Record<string, unknown>;
+  topLevelMessage?: unknown;
+  dataMessage?: unknown;
+}): { id: string; source: CliqNativeMessageIdSource } {
+  const detailsMessage = params.messageDetails?.message;
+  if (detailsMessage && typeof detailsMessage === "object" && !Array.isArray(detailsMessage)) {
+    const id = normalizeNativeMessageId((detailsMessage as Record<string, unknown>).id);
+    if (id) return { id, source: "message_details.message.id" };
+  }
+  if (
+    params.topLevelMessage &&
+    typeof params.topLevelMessage === "object" &&
+    !Array.isArray(params.topLevelMessage)
+  ) {
+    const id = normalizeNativeMessageId((params.topLevelMessage as Record<string, unknown>).id);
+    if (id) return { id, source: "message.id" };
+  }
+  if (
+    params.dataMessage &&
+    typeof params.dataMessage === "object" &&
+    !Array.isArray(params.dataMessage)
+  ) {
+    const id = normalizeNativeMessageId((params.dataMessage as Record<string, unknown>).id);
+    if (id) return { id, source: "data.message.id" };
+  }
+  return { id: "", source: "none" };
+}
+
 function normalizeCliqEventId(raw: unknown): string {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
@@ -820,6 +936,15 @@ export function parseCliqWebhookPayload(
     }
   }
 
+  // Capture the original top-level message and data.message BEFORE
+  // participation unwrapping so the native-id source reports accurately.
+  const originalTopLevelMessage = payload.message;
+  const originalDataMessage =
+    payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+      ? payload.data.message
+      : undefined;
+  const messageDetailsObj = parseJsonObjectIfString(payload.message_details);
+
   // Participation Handler payload unwrapping (issue #279):
   // When Zoho calls the participation_handler, it delivers `operation`
   // (e.g. "message_sent") and `data` (which holds `message` among other fields).
@@ -834,8 +959,23 @@ export function parseCliqWebhookPayload(
     }
   }
 
+  const nativeIdInfo = extractNativeMessageId({
+    messageDetails: messageDetailsObj,
+    topLevelMessage: originalTopLevelMessage,
+    dataMessage: originalDataMessage,
+  });
   const extracted = extractMessageText(payload);
-  const { text, messageId, time } = extracted;
+  const { text } = extracted;
+  const time =
+    extracted.time ||
+    normalizePayloadTime(messageDetailsObj?.time) ||
+    normalizePayloadTime(payload.time) ||
+    normalizePayloadTime(
+      payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+        ? payload.data.time
+        : undefined,
+    );
+  const messageId = nativeIdInfo.id || normalizeNativeMessageId(extracted.messageId);
   const attachments = extractMessageAttachments(payload);
   // Forwarded-message context (issue #223). A forward carries its original
   // body outside the plain `message` string the bot Message handler receives,
@@ -1063,6 +1203,8 @@ export function parseCliqWebhookPayload(
     forward,
     handlerSchema: classifyCliqHandlerSchema(payload.handlerSchema),
     handlerSchemaVersion: payload.handlerSchema,
+    nativeMessageId: nativeIdInfo.id || undefined,
+    nativeMessageIdSource: nativeIdInfo.source,
     handler,
   };
 }
@@ -1493,6 +1635,40 @@ export async function deliverCliqQueuedFollowupBatch(
 }
 
 /**
+ * Decide whether to post an instant ack reaction for this inbound turn,
+ * honoring `messages.ackReactionScope` (`all` | `direct` | `group-all` |
+ * `group-mentions` | `off` | `none`). When unset, defaults to DMs and
+ * directed channel turns (mentions / replies to bot), plus unmentioned turns
+ * where the placeholder itself was admitted.
+ */
+export function shouldSendCliqAckReaction(params: {
+  scope?: string;
+  isDirect: boolean;
+  isGroup: boolean;
+  effectiveWasMentioned: boolean;
+  isReplyToBot: boolean;
+  unmentionedPlaceholderAdmitted?: boolean;
+}): boolean {
+  const raw = typeof params.scope === "string" ? params.scope.trim().toLowerCase() : "";
+  if (!raw) {
+    return (
+      params.isDirect ||
+      params.effectiveWasMentioned ||
+      params.isReplyToBot ||
+      params.unmentionedPlaceholderAdmitted === true
+    );
+  }
+  if (raw === "off" || raw === "none") return false;
+  if (raw === "all") return true;
+  if (raw === "direct") return params.isDirect;
+  if (raw === "group-all") return params.isGroup;
+  if (raw === "group-mentions") {
+    return params.isGroup && (params.effectiveWasMentioned || params.isReplyToBot);
+  }
+  return false;
+}
+
+/**
  * Dispatch a parsed inbound Cliq message into the OpenClaw inbound pipeline
  * via `runtime.channel.inbound.run`. Builds the normalized turn context from
  * the legacy `runtime.channel.reply.*` + `runtime.channel.routing.*` helpers
@@ -1527,7 +1703,7 @@ export async function dispatchCliqInbound(params: {
      | "listChatMessages"
      | "deleteMessage"
      | "downloadAttachment"
-    > & Partial<Pick<CliqClient, "downloadAttachmentUrl" | "deletePlaceholderCleanup">>;
+    > & Partial<Pick<CliqClient, "downloadAttachmentUrl" | "deletePlaceholderCleanup" | "addMessageReaction">>;
 }): Promise<void> {
   const { runtime, cfg, account, parsed, onError, turnAdoptionLifecycle, accountAbortSignal } = params;
   const peerKind = parsed.isGroup ? "group" : "dm";
@@ -2081,7 +2257,51 @@ export async function dispatchCliqInbound(params: {
   }
   const contentTurn = beginCliqContentTurn(parsed, account);
   const isLikelyRedelivery = contentTurn?.hadInFlightTurn ?? false;
+  // Ack reaction (issue #390): when a native Cliq message id, a usable
+  // refresh token, and a non-empty `channels.cliq.ackReaction` are present,
+  // post one reaction to the user's message at turn start (honoring
+  // `messages.ackReactionScope`). On success, suppress the thinking
+  // placeholder for this turn; on any failure, keep the placeholder. No
+  // removal or rotation; reaction failures never fail a turn.
+  const ackReactionEmoji =
+    typeof account.ackReaction === "string" ? account.ackReaction.trim() : "";
+  const ackReactionScope = (
+    cfg as unknown as { messages?: { ackReactionScope?: unknown } }
+  ).messages?.ackReactionScope;
+  let ackReactionSent = false;
   if (
+    ackReactionEmoji &&
+    parsed.nativeMessageId &&
+    parsed.chatId.trim() &&
+    account.refreshToken &&
+    typeof client.addMessageReaction === "function" &&
+    !isAbort &&
+    !isLikelyRedelivery &&
+    shouldSendCliqAckReaction({
+      scope: typeof ackReactionScope === "string" ? ackReactionScope : undefined,
+      isDirect: !parsed.isGroup,
+      isGroup: parsed.isGroup,
+      effectiveWasMentioned: parsed.isGroup
+        ? isCliqExplicitBotMention(parsed, account)
+        : false,
+      isReplyToBot: parsed.isGroup ? isReplyToBot(parsed, account) : false,
+      unmentionedPlaceholderAdmitted,
+    })
+  ) {
+    try {
+      const ok = await client.addMessageReaction({
+        chatId: parsed.chatId.trim(),
+        messageId: parsed.nativeMessageId,
+        emoji: ackReactionEmoji,
+      });
+      ackReactionSent = ok === true;
+    } catch (err) {
+      ackReactionSent = false;
+      onError?.(err, { kind: "ack-reaction" });
+    }
+  }
+  if (
+    !ackReactionSent &&
     (account.thinking?.mode === "placeholder" ||
       account.thinking?.mode === "card") &&
     account.refreshToken &&

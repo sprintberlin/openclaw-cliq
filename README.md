@@ -182,7 +182,7 @@ Each scope's grant is shown in parentheses — *client_credentials* is fetched a
 - **`ZohoCliq.Chats.UPDATE`** *(refresh token)* — Native v3 typing via `POST /api/v3/chats/{chat_id}/activities` with body `{"action":"typing"}` (success is empty HTTP 204). A user id is not a chat id. This scope does not unlock `GET /api/v2/chats`. Cliq renders the indicator as the **human refresh-token owner**, never as the bot; the API exposes no sender override. The plugin therefore defaults `heartbeat.typing` to `"dm"` and suppresses this activity in shared rooms.
 - **`ZohoCliq.Messages.READ`** *(refresh token)* — Read recent chat messages to resolve an inbound file attachment's file id when a legacy/custom handler forwarded only its name (the plugin fetches the file message via `GET /api/v2/chats/{chatId}/messages` to recover the downloadable id). The current generated Message Handler forwards the Deluge FILE bytes directly as multipart, but this scope remains useful as a compatibility fallback, for quote/reply parent-text fetches, and for bounded `message(action=read)` history.
 - **`ZohoCliq.Messages.DELETE`** *(refresh token)* — Delete a sent message via the v3 bulk-delete endpoint (only when the `delete` family resolves to v3 — the v2 single-message delete reuses `Messages.UPDATE`; opt-in, see [§4](#4-openclaw-configuration)).
-- **`ZohoCliq.messageactions.CREATE`** *(refresh token)* — Add / remove message reactions (the `message(action=react)` tool).
+- **`ZohoCliq.messageactions.CREATE`** *(refresh token)* — Add message reactions (the `message(action=react)` tool and the automatic turn-start ack reaction when a native message id is present; see `channels.cliq.ackReaction`). Note: `addMessageReaction` works add-only; automatic ack reactions never remove or rotate reactions.
 - **`ZohoCliq.Attachments.READ`** *(refresh token)* — Download inbound file / image / voice attachments (`GET /api/v2/files/{id}`) so they reach the agent.
 
 > **Image analysis requires a vision-capable model.** Plugin channels (like Cliq) route
@@ -532,6 +532,8 @@ Every field except the required ones has a sensible default; `groups` / `thinkin
 
   **Turn it off.** Set `thinking.mode: "off"` so no placeholder is posted. To also get a fresh final message instead of an in-place replace of that bubble, set `streaming.mode: "off"`.
 
+- **`ackReaction` (optional, default `"👀"`).** Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when Zoho forwards a **native message id** (`message_details.message.id`, `message.id`, or `data.message.id`) and a user-context `refreshToken` with `ZohoCliq.messageactions.CREATE` is configured. Set to `""` to disable. Honors OpenClaw's global `messages.ackReactionScope` (`all` | `direct` | `group-all` | `group-mentions` | `off` | `none`; defaults to DMs and directed channel turns when unset). When the reaction succeeds, the thinking placeholder bubble is suppressed for that turn (progress drafts remain unchanged); when no native id is present, the scope is missing, or the reaction call fails, the thinking placeholder runs as usual and the turn never fails. Reactions are add-only (no removal or rotation).
+
   **Modes.** `thinking.mode` selects the acknowledgement style: `"placeholder"` (default — post a lightweight text placeholder, default `💭 …`, configurable via `thinking.text`, then edit it in place into the final reply — exactly one message, no duplicate), `"card"` (post a v3 Message Card status indicator — a `modern-inline` card — instead of plain text, and transition its title through explicit phases as the turn runs: it is first posted with the "thinking" phase title `thinking.thinkingText`, default `💭 thinking…`, then edited in place to the "generating" phase title `thinking.text`, default `Generating…`, right before the agent turn dispatches, and finally edited into the reply text when the reply arrives), or `"off"` (no extra API call per turn). On `apiVersion: "v3"` the card is a real card posted via the v3 Message Card endpoints (DM via `POST /api/v3/bots/{botId}/messages` with scope `Webhooks.CREATE`, channel via `POST /api/v3/channels/{name}/message` with scope `Channels.CREATE`); on v2 it degrades to the plain-text placeholder since v2 has no buttonless card. Native v3 typing (`POST /api/v3/chats/{chat_id}/activities`) is separate and posts as the refresh-token owner, not as the bot; this bot-owned placeholder remains the safe visible progress surface for shared rooms.
 
   **Animation.** `thinking.animate` cycles the placeholder through text frames on an interval while the agent turn has not produced a real draft update: `"dots"` (default — `💭 .` → `💭 ..` → `💭 ...`), `"spinner"` (braille-spinner frames prefixed with a fixed `thinking…` label), `"custom"` (cycles `thinking.animateFrames`, a string array — needs ≥2 non-empty entries or it degrades to the static placeholder), or `"off"` (static placeholder). The interval is `thinking.animateIntervalMs` (default 1200 ms, **hard-floored to 800 ms** to protect the Cliq edit rate limit) and the total animation duration is capped (default 60 s — past the cap the animation stops and holds the last frame so a long turn does not hammer the edit endpoint). The animation reuses the existing `editMessage` path (`Messages.UPDATE`, same `refreshToken` precondition as the placeholder itself); a failed frame edit stops the animation but never breaks the turn. The animation also stops when the account is shut down (or the turn's claim is aborted): no further frame is scheduled, a frame whose edit has not started is skipped, and pending live-edit throttle / 429 backoff timers and progress-draft timers are cancelled immediately. An edit already in flight is still drained by `stop()` and its HTTP request cannot be cancelled. Outbound Cliq HTTP calls also have no per-attempt deadline, so the plugin does not guarantee that the channel finishes stopping within the gateway's 5-second stop window ([#351](https://github.com/sprintberlin/openclaw-cliq/issues/351)). With `streaming.mode: "partial"`, `"block"`, or `"progress"`, animation covers the otherwise silent tool/reasoning phase, then stops permanently at the first substantive preview/progress/final update. The stop drains an in-flight frame PUT before that real update is applied, so a late frame cannot overwrite the growing draft. No new OAuth scope.
@@ -677,12 +679,30 @@ webhookSecret = "<the same secret you set as webhookSecret in openclaw.json>";
 // raw-JSON path below.
 payload = Map();
 payload.put("handler", "message");   // <-- use "mention" in the Mention Handler
-// Generated-handler payload contract marker (issue #228). Keep this literal:
-// `openclaw cliq doctor` reads it back to identify a stale Zoho-held script.
-payload.put("handlerSchema", "v6");
+// Generated-handler payload contract marker (issue #228 / #390). Keep this
+// literal: `openclaw cliq doctor` reads it back to identify a stale Zoho-held
+// script.
+payload.put("handlerSchema", "v7");
 payload.put("message", message);
 payload.put("user", user);
 payload.put("chat", chat);
+if (message_details != null)
+{
+    payload.put("message_details", message_details);
+}
+if (mentions != null)
+{
+    payload.put("mentions", mentions);
+}
+// Message Handler only — omit `links` in the Mention Handler.
+if (links != null)
+{
+    payload.put("links", links);
+}
+if (location != null)
+{
+    payload.put("location", location);
+}
 // Per-execution event id (issue #196). Cliq's bot Message Handler exposes no
 // native message/event id, so the handler mints one itself. It is created once
 // per handler execution and reused if the same POST body is retried, so an
@@ -761,7 +781,7 @@ try
         partSchema = Map();
         partSchema.put("stringPart", "true");
         partSchema.put("paramName", "handlerSchema");
-        partSchema.put("content", "v6");
+        partSchema.put("content", "v7");
         requestFiles.add(partSchema);
         partMessage = Map();
         partMessage.put("stringPart", "true");
@@ -798,6 +818,28 @@ try
             partChatType.put("paramName", "chatType");
             partChatType.put("content", "" + chat.get("type"));
             requestFiles.add(partChatType);
+        }
+        if (message_details != null)
+        {
+            if (message_details.get("time") != null)
+            {
+                partMessageTime = Map();
+                partMessageTime.put("stringPart", "true");
+                partMessageTime.put("paramName", "messageTime");
+                partMessageTime.put("content", "" + message_details.get("time"));
+                requestFiles.add(partMessageTime);
+            }
+            if (message_details.get("message") != null)
+            {
+                if (message_details.get("message").get("id") != null)
+                {
+                    partMessageId = Map();
+                    partMessageId.put("stringPart", "true");
+                    partMessageId.put("paramName", "messageId");
+                    partMessageId.put("content", "" + message_details.get("message").get("id"));
+                    requestFiles.add(partMessageId);
+                }
+            }
         }
         for each attachment in attachmentFiles
         {
@@ -1267,7 +1309,7 @@ Exit codes:
 
 Secrets, tokens, auth codes, and sensitive Zoho response bodies are redacted from every report.
 
-The public-webhook stage includes the same optional `handler_secret` comparison as `openclaw cliq webhook-preflight`: with `botId` and `ZohoCliq.Bots.READ`, Message/Mention handler secret fingerprints and webhook URLs are checked against loaded config. The read-back also reports whether the installed handlers carry the current serialization (`handlerSchema v6`) and failure-response fallback contracts; this is static evidence, not a live delivery test. A mismatch or stale generated script fails the stage without exposing either secret; an unreadable or unrecognisable handler is reported as skipped, never as evidence of equality or contract presence.
+The public-webhook stage includes the same optional `handler_secret` comparison as `openclaw cliq webhook-preflight`: with `botId` and `ZohoCliq.Bots.READ`, Message/Mention handler secret fingerprints and webhook URLs are checked against loaded config. The read-back also reports whether the installed handlers carry the current serialization (`handlerSchema v7`), full-payload forwarding (`message_details` for Message/Mention; `data` and `time` for Participation), and failure-response fallback contracts, plus whether a native message id has been observed on inbound traffic; this is static/observational evidence, not a live delivery test. A mismatch or stale generated script fails the stage without exposing either secret; an unreadable or unrecognisable handler is reported as skipped, never as evidence of equality or contract presence. The capabilities stage also reports whether the user-context refresh token reports `ZohoCliq.messageactions.CREATE` for add-only ack reactions.
 
 #### Smoke testing with curl
 

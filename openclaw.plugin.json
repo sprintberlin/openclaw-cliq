@@ -590,6 +590,10 @@
           }
         }
       },
+      "ackReaction": {
+        "type": "string",
+        "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
+      },
       "thinking": {
         "type": "object",
         "additionalProperties": false,
@@ -1349,6 +1353,10 @@
                   "default": "minimal"
                 }
               }
+            },
+            "ackReaction": {
+              "type": "string",
+              "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
             },
             "thinking": {
               "type": "object",
@@ -2170,6 +2178,10 @@
               }
             }
           },
+          "ackReaction": {
+            "type": "string",
+            "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
+          },
           "thinking": {
             "type": "object",
             "additionalProperties": false,
@@ -2929,6 +2941,10 @@
                       "default": "minimal"
                     }
                   }
+                },
+                "ackReaction": {
+                  "type": "string",
+                  "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
                 },
                 "thinking": {
                   "type": "object",

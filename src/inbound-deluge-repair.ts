@@ -46,7 +46,7 @@ const VALUE_START =
   /^\{\s*"handler"\s*:\s*"(?:message|mention|dm)"\s*,\s*(?:"[A-Za-z0-9_]+"\s*:\s*"[^"\\\n]*"\s*,\s*)*"message"\s*:\s*"/;
 
 const TAIL_BOUNDARY =
-  /"\s*,\s*"(?:user|chat|eventId|event_id|attachments|mentions|channel|thread)"\s*:/g;
+  /"\s*,\s*"(?:message_details|user|chat|eventId|event_id|attachments|mentions|links|location|data|time|channel|thread)"\s*:/g;
 
 /**
  * Parse a Deluge `Map.toString()` literal (issue #273).

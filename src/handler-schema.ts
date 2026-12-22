@@ -27,9 +27,14 @@ export const CLIQ_HANDLER_SCHEMA_FIELD = "handlerSchema";
  * the #260 delivery fallback: Message and Mention handlers wrap `invokeUrl`
  * in `try`/`catch` with `detailed: true`, and a non-`2xx` status or caught
  * exception returns one generic content-free fallback `text` beside the
- * `eventId` so the user is never left in silence.
+ * `eventId` so the user is never left in silence. `v7` forwards the full
+ * documented handler payload without loss (#390): `message_details`,
+ * `mentions`, `location`, and (Message-only) `links` on Message/Mention
+ * handlers (flat scalar `messageTime`/`messageId` stringParts on the
+ * multipart attachment branch), plus `data.time` and the full `data` map on
+ * Participation handlers.
  */
-export const CLIQ_HANDLER_SCHEMA_VERSION = "v6";
+export const CLIQ_HANDLER_SCHEMA_VERSION = "v7";
 
 export type CliqHandlerSchemaCompatibility = "current" | "missing" | "unsupported";
 

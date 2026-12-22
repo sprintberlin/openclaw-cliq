@@ -23,7 +23,7 @@ const SECRET = "configured-secret-value";
 function script(
   secret = SECRET,
   url = HOOK_URL,
-  extra = `payload.put("${CLIQ_HANDLER_SCHEMA_FIELD}", "${CLIQ_HANDLER_SCHEMA_VERSION}");\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`,
+  extra = `payload.put("${CLIQ_HANDLER_SCHEMA_FIELD}", "${CLIQ_HANDLER_SCHEMA_VERSION}");\npayload.put("eventId", eventId);\npayload.put("message_details", message_details);\npayload.put("data", data);\npayload.put("time", data.get("time"));\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`,
 ): string {
   return `webhookUrl = "${url}";\nwebhookSecret = "${secret}";\n${extra}\npayload = Map();`;
 }
@@ -128,7 +128,8 @@ describe("checkCliqHandlerConsistency (issue #124)", () => {
       `webhookSecret = "${SECRET}";`,
       'payload = Map();',
       'payload.put("handler","message");',
-      'payload.put("handlerSchema","v6");',
+      'payload.put("handlerSchema","v7");',
+      'payload.put("message_details",message_details);',
       'payload.put("eventId",eventId);',
       'response = Map();',
       'response.put("eventId",eventId);',
@@ -151,7 +152,7 @@ describe("checkCliqHandlerConsistency (issue #124)", () => {
       'return response;',
     ].join("\n");
     const result = checkCliqHandlerConsistency({
-      handlers: handlers(zohoFormattedMessage, script()),
+      handlers: handlers(zohoFormattedMessage, script(), script()),
       configSecret: SECRET,
       expectedWebhookUrl: HOOK_URL,
     });
@@ -166,10 +167,10 @@ describe("checkCliqHandlerConsistency (issue #124)", () => {
       expectedWebhookUrl: HOOK_URL,
     });
     expect(result.status).toBe("fail");
-    expect(result.detail).toMatch(/lacks the v6 webhook status\/exception fallback/i);
+    expect(result.detail).toMatch(/lacks the webhook status\/exception fallback/i);
   });
 
-  it("fails a generated handler whose v6 marker lacks the delivery fallback", () => {
+  it("fails a generated handler whose v7 marker lacks the delivery fallback", () => {
     const noFallback = script().split("\ndelivery = invokeUrl")[0]!;
     const result = checkCliqHandlerConsistency({
       handlers: handlers(noFallback),
@@ -177,7 +178,7 @@ describe("checkCliqHandlerConsistency (issue #124)", () => {
       expectedWebhookUrl: HOOK_URL,
     });
     expect(result.status).toBe("fail");
-    expect(result.detail).toMatch(/lacks the v6 webhook status\/exception fallback/i);
+    expect(result.detail).toMatch(/lacks the webhook status\/exception fallback/i);
     expect(result.detail).not.toContain(SECRET);
   });
 
@@ -634,7 +635,7 @@ describe("handler-read classification (issue #249)", () => {
   it("reports installed serialization/failure-response contract evidence on pass (issue #262)", () => {
     const script = (type: string) =>
       type === "message_handler" || type === "mention_handler"
-        ? `webhookUrl = "${HOOK_URL}";\nwebhookSecret = "${SECRET}";\npayload.put("handlerSchema", "v6");\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`
+        ? `webhookUrl = "${HOOK_URL}";\nwebhookSecret = "${SECRET}";\npayload.put("handlerSchema", "v7");\npayload.put("message_details", message_details);\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`
         : "";
     const result = checkCliqHandlerConsistency({
       handlers: [
@@ -645,7 +646,7 @@ describe("handler-read classification (issue #249)", () => {
       expectedWebhookUrl: HOOK_URL,
     });
     expect(result.status).toBe("pass");
-    expect(result.detail).toMatch(/serialization\/failure-response contract: present \(handlerSchema v6, failure fallback present\)/);
+    expect(result.detail).toMatch(/serialization\/failure-response contract: present \(handlerSchema v7, failure fallback present, full payload fields present\)/);
     // The evidence names contracts, never script bodies or secrets.
     expect(result.detail).not.toContain("invokeUrl [url:");
     expect(result.detail).not.toContain(SECRET);
@@ -653,7 +654,7 @@ describe("handler-read classification (issue #249)", () => {
 
   it("never reports pass when the failure-response contract is stale (issue #262)", () => {
     // Schema is current but the v6 fallback constructs are absent.
-    const staleScript = `webhookUrl = "${HOOK_URL}";\nwebhookSecret = "${SECRET}";\npayload.put("handlerSchema", "v6");\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];`;
+    const staleScript = `webhookUrl = "${HOOK_URL}";\nwebhookSecret = "${SECRET}";\npayload.put("handlerSchema", "v7");\npayload.put("message_details", message_details);\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];`;
     const result = checkCliqHandlerConsistency({
       handlers: [{ type: "message_handler", script: staleScript }],
       configSecret: SECRET,
@@ -663,7 +664,7 @@ describe("handler-read classification (issue #249)", () => {
   });
 
   it("reports unreadable contract evidence as skipped, not pass (issue #262)", () => {
-    const okScript = `webhookUrl = "${HOOK_URL}";\nwebhookSecret = "${SECRET}";\npayload.put("handlerSchema", "v6");\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`;
+    const okScript = `webhookUrl = "${HOOK_URL}";\nwebhookSecret = "${SECRET}";\npayload.put("handlerSchema", "v7");\npayload.put("message_details", message_details);\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`;
     const result = checkCliqHandlerConsistency({
       handlers: [
         { type: "message_handler", script: okScript },
