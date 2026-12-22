@@ -8882,6 +8882,176 @@ describe("progress-mode single-message guarantee & in-flight Deluge retry (issue
     expect(dispatchedIds).toEqual(["evt:turn-1", "evt:turn-2"]);
   });
 
+  it("does not post a second thinking placeholder for a steered DM while turn 1 is active (#385)", async () => {
+    const client = makeProgressClient();
+    const errors: { err: unknown; info: { kind: string } }[] = [];
+    let releaseFirst: (() => void) | undefined;
+    let firstStartedResolve: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstStartedResolve = resolve;
+    });
+    const dispatchedIds: string[] = [];
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      dispatchedIds.push(raw.messageId);
+      if (raw.messageId === "evt:steer-1") {
+        firstStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        await turn.delivery.deliver({ text: "Final combined answer" }, { kind: "final", final: true });
+        return;
+      }
+      if (raw.messageId === "evt:steer-2") {
+        return {
+          admission: { kind: "dispatch" },
+          dispatched: true,
+          dispatchResult: {
+            queuedFinal: false,
+            deferredToActiveRun: "steer",
+            counts: { tool: 0, block: 0, final: 0 },
+          },
+        };
+      }
+      await turn.delivery.deliver({ text: "Sequential answer" }, { kind: "final", final: true });
+    });
+
+    const p1 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "steer-1", message: "a" }))!,
+      client,
+      onError: (err, info) => errors.push({ err, info }),
+    });
+    await firstStarted;
+
+    // A second, different DM arrives while turn 1 is active; Core accepts it as a steer.
+    const p2 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "steer-2", message: "add this detail" }))!,
+      client,
+      onError: (err, info) => errors.push({ err, info }),
+    });
+    await p2;
+
+    releaseFirst?.();
+    await p1;
+
+    expect(dispatchedIds).toEqual(["evt:steer-1", "evt:steer-2"]);
+    // Only placeholder A was posted — no second placeholder B, no delete/cleanup error.
+    expect(client.ops.filter((op) => op.op === "send")).toHaveLength(1);
+    expect(client.ops.filter((op) => op.op === "edit").at(-1)).toMatchObject({
+      messageId: "msg-1",
+      text: "Final combined answer",
+    });
+    expect(client.ops.filter((op) => op.op === "delete")).toHaveLength(0);
+    expect(errors).toHaveLength(0);
+
+    // Once turn 1 settles, a sequential DM gets a fresh placeholder again.
+    await dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "steer-3", message: "next question" }))!,
+      client,
+      onError: (err, info) => errors.push({ err, info }),
+    });
+    expect(client.ops.filter((op) => op.op === "send")).toHaveLength(2);
+    expect(client.ops.filter((op) => op.op === "edit").at(-1)).toMatchObject({
+      messageId: "msg-2",
+      text: "Sequential answer",
+    });
+    expect(errors).toHaveLength(0);
+  });
+
+  it("skips a second eager placeholder for a genuinely queued follow-up and still delivers its later reply (#385)", async () => {
+    const client = makeProgressClient();
+    const errors: { err: unknown; info: { kind: string } }[] = [];
+    let releaseFirst: (() => void) | undefined;
+    let firstStartedResolve: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstStartedResolve = resolve;
+    });
+    let followupBatch:
+      | ((batch: {
+          originatingChannel?: string;
+          payloads?: { text?: string }[];
+          completion?: { kind?: string };
+        }) => Promise<void>)
+      | undefined;
+    const dispatchedIds: string[] = [];
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      dispatchedIds.push(raw.messageId);
+      if (raw.messageId === "evt:fu-1") {
+        firstStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        await turn.delivery.deliver({ text: "Answer 1" }, { kind: "final", final: true });
+        return;
+      }
+      followupBatch = (turn as unknown as {
+        replyOptions?: { onQueuedFollowupReplyBatch?: typeof followupBatch };
+      }).replyOptions?.onQueuedFollowupReplyBatch;
+      return {
+        admission: { kind: "dispatch" },
+        dispatched: true,
+        dispatchResult: {
+          queuedFinal: false,
+          deferredToActiveRun: "followup",
+          counts: { tool: 0, block: 0, final: 0 },
+        },
+      };
+    });
+
+    const p1 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "fu-1", message: "first task" }))!,
+      client,
+      onError: (err, info) => errors.push({ err, info }),
+    });
+    await firstStarted;
+
+    const p2 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "fu-2", message: "second task" }))!,
+      client,
+      onError: (err, info) => errors.push({ err, info }),
+    });
+    await p2;
+
+    releaseFirst?.();
+    await p1;
+
+    // Only one eager placeholder was posted during the overlap.
+    expect(dispatchedIds).toEqual(["evt:fu-1", "evt:fu-2"]);
+    expect(client.ops.filter((op) => op.op === "send")).toHaveLength(1);
+    expect(client.ops.filter((op) => op.op === "edit").at(-1)).toMatchObject({
+      messageId: "msg-1",
+      text: "Answer 1",
+    });
+    expect(errors).toHaveLength(0);
+
+    // Core later delivers the queued follow-up reply through its batch callback.
+    expect(followupBatch).toBeDefined();
+    await followupBatch?.({
+      originatingChannel: "cliq",
+      payloads: [{ text: "Answer 2 (queued)" }],
+      completion: { kind: "final" },
+    });
+    const sentTexts = client.ops
+      .filter((op) => op.op === "send")
+      .map((op) => op.text);
+    expect(sentTexts).toContain("Answer 2 (queued)");
+    expect(errors).toHaveLength(0);
+  });
+
   it("never suppresses an abort intent and releases the in-flight slot if turn 1 fails", async () => {
     const client = makeProgressClient();
     const dispatchedIds: string[] = [];

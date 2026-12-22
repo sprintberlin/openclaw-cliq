@@ -3214,6 +3214,57 @@ describe("deletePlaceholderDraft with a real CliqClient (issue #352)", () => {
     }
   });
 
+  it("warns that the placeholder remains unretired when delete returns message_delete_failed and the space fallback edit returns 400 (#385)", async () => {
+    const { make, of, lines } = harness({
+      version: "v3",
+      edit: () =>
+        new Response(JSON.stringify({ message: "Invalid message text RAW_SPACE_BODY" }), {
+          status: 400,
+        }),
+    });
+    const client = make();
+    const onError = vi.fn();
+    const loggerLines: { level: string; msg: string }[] = [];
+    const cleanupLogger: CliqLogger = {
+      warn: (msg: string) => loggerLines.push({ level: "warn", msg }),
+      error: (msg: string) => loggerLines.push({ level: "error", msg }),
+    };
+
+    await expect(
+      deletePlaceholderDraft({
+        client,
+        draft: { messageId: "ph-B", chatId: "CT_dm_385" },
+        to: "u1",
+        isDm: true,
+        onError,
+        logger: cleanupLogger,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(of("DELETE")).toHaveLength(1);
+    expect(of("DELETE")[0].url).toContain("/api/v3/chats/CT_dm_385/messagess");
+    expect(of("PUT")).toHaveLength(1);
+    expect(of("PUT")[0].url).toContain("/api/v2/chats/CT_dm_385/messages/ph-B");
+    expect(JSON.parse(of("PUT")[0].body ?? "{}")).toEqual({ text: " " });
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][1]).toEqual({ kind: "thinking-placeholder-cleanup" });
+    expect(onError.mock.calls[0][0]).toMatchObject({ kind: "format_rejected", status: 400 });
+
+    const unretired = loggerLines.filter((line) =>
+      line.level === "warn" && line.msg.includes("thinking placeholder unretired"),
+    );
+    expect(unretired).toHaveLength(1);
+    expect(unretired[0].msg).toContain("delete=unsupported");
+    expect(unretired[0].msg).toContain("edit=status=400,kind=format_rejected");
+    for (const line of [...lines, ...loggerLines]) {
+      expect(line.msg).not.toContain(REFUSAL_BODY);
+      expect(line.msg).not.toContain("RAW_SPACE_BODY");
+      expect(line.msg).not.toContain("REFRESH_TOKEN_VALUE_xyz");
+      expect(line.msg).not.toContain(REFRESH_ACCESS);
+    }
+  });
+
   it("serves two overlapping cleanups for one chat and still skips a cleanup that starts after both settle", async () => {
     let release: (() => void) | undefined;
     const gate = new Promise<void>((resolve) => {

@@ -71,6 +71,15 @@ import {
 
 const DEFAULT_CHAR_LIMIT = 5000;
 
+function formatCleanupEditErrorForLog(err: unknown): string {
+  if (err instanceof CliqSendError) {
+    return err.status !== undefined
+      ? `status=${err.status},kind=${err.kind}`
+      : `kind=${err.kind}`;
+  }
+  return formatCliqErrorCauseForLog(err) || "error";
+}
+
 function isDeleteUnsupportedError(err: unknown): boolean {
   return err instanceof CliqSendError && err.kind === "delete_unsupported";
 }
@@ -473,7 +482,15 @@ export function createLiveEditDeliver(
       progressDraftStale = false;
       return;
     }
-    await safeDeleteDraft();
+    const deleted = await safeDeleteDraft();
+    if (!deleted) {
+      const editDetail = outcome.error
+        ? formatCleanupEditErrorForLog(outcome.error)
+        : outcome.reason;
+      opts.logger?.warn?.(
+        `[cliq] progress draft unretired: target=${targetKind} messageId=${draftMessageId ?? "unknown"} delete=failed edit=${editDetail}`,
+      );
+    }
     sealDraft();
   };
 
@@ -499,6 +516,14 @@ export function createLiveEditDeliver(
       allowShrink: true,
     });
     if (!outcome.ok && outcome.reason === "aborted") return;
+    if (!outcome.ok) {
+      const editDetail = outcome.error
+        ? formatCleanupEditErrorForLog(outcome.error)
+        : outcome.reason;
+      opts.logger?.warn?.(
+        `[cliq] progress draft unretired: target=${targetKind} messageId=${draftMessageId ?? "unknown"} delete=failed edit=${editDetail}`,
+      );
+    }
     sealDraft();
   };
 
@@ -1280,8 +1305,9 @@ export async function deletePlaceholderDraft(opts: {
   to: string;
   isDm: boolean;
   onError?: (err: unknown, info: { kind: string }) => void;
+  logger?: CliqLogger;
 }): Promise<void> {
-  const { client, draft, to, isDm, onError } = opts;
+  const { client, draft, to, isDm, onError, logger } = opts;
   let chatId = draft.chatId;
   if (!chatId && !isDm) {
     try {
@@ -1293,10 +1319,16 @@ export async function deletePlaceholderDraft(opts: {
   }
   if (!chatId) return;
   let deleted = false;
+  let deleteOutcome: "unsupported" | "skipped_or_false" | "failed" = "skipped_or_false";
   try {
     deleted = await cleanupDeleteMessage(client, { chatId, messageId: draft.messageId });
   } catch (err) {
-    if (!isDeleteUnsupportedError(err)) onError?.(err, { kind: "thinking-placeholder-cleanup" });
+    if (isDeleteUnsupportedError(err)) {
+      deleteOutcome = "unsupported";
+    } else {
+      deleteOutcome = "failed";
+      onError?.(err, { kind: "thinking-placeholder-cleanup" });
+    }
   }
   if (deleted) return;
   try {
@@ -1306,6 +1338,9 @@ export async function deletePlaceholderDraft(opts: {
       text: CLIQ_CARD_PLACEHOLDER_FINAL,
     });
   } catch (err) {
+    logger?.warn?.(
+      `[cliq] thinking placeholder unretired: chatId=${chatId} messageId=${draft.messageId} delete=${deleteOutcome} edit=${formatCleanupEditErrorForLog(err)}`,
+    );
     onError?.(err, { kind: "thinking-placeholder-cleanup" });
   }
 }

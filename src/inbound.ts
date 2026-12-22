@@ -49,7 +49,12 @@ import { renderCliqProgressDraftText } from "./progress-render.js";
 import { startThinkingAnimation, type ThinkingAnimation } from "./thinking-animate.js";
 import { createCliqProgressDraftController } from "./progress-draft.js";
 import { readInboundProcessedOutcome } from "./sdk-compat.js";
-import { beginCliqContentTurn, beginCliqInFlightEventTurn } from "./dedupe.js";
+import {
+  beginCliqActiveConversationTurn,
+  beginCliqContentTurn,
+  beginCliqInFlightEventTurn,
+  type CliqActiveConversationTurn,
+} from "./dedupe.js";
 import {
   isSensitiveInbound,
   buildConfirmCardButtons,
@@ -1828,6 +1833,7 @@ export async function dispatchCliqInbound(params: {
     return;
   }
 
+  let activeConversationTurn: CliqActiveConversationTurn | null = null;
   try {
 
   // Confirm gate — cancel short-circuit (Phase 3). When the inbound message
@@ -2268,6 +2274,20 @@ export async function dispatchCliqInbound(params: {
   }
   const contentTurn = beginCliqContentTurn(parsed, account);
   const isLikelyRedelivery = contentTurn?.hadInFlightTurn ?? false;
+  // Issue #385: do not post a second eager thinking placeholder for a DM
+  // arriving while another DM turn is already active on the same conversation
+  // lane. Core may accept the new DM as a steer into the active run or as a
+  // deferred follow-up; either way it will never consume a second placeholder.
+  // Dispatch still proceeds normally so steers and follow-ups are delivered.
+  activeConversationTurn =
+    !parsed.isGroup && !isAbort && !isLikelyRedelivery
+      ? beginCliqActiveConversationTurn({
+          accountId: account.accountId,
+          sessionKey: route.sessionKey,
+          target: deliverTo,
+        })
+      : null;
+  const hasActiveDmTurn = activeConversationTurn?.hadActiveTurn ?? false;
   // Ack reaction (issue #390): when a native Cliq message id, a usable
   // refresh token, and a non-empty `channels.cliq.ackReaction` are present,
   // post one reaction to the user's message at turn start (honoring
@@ -2336,6 +2356,7 @@ export async function dispatchCliqInbound(params: {
     account.refreshToken &&
     !isAbort &&
     !isLikelyRedelivery &&
+    !hasActiveDmTurn &&
     // Issue #283: an unmentioned always-on group turn must be able to end
     // silently. A placeholder posted before the agent runs would either leak
     // as a stray `💭 …` or be rewritten into a failure bubble for chatter
@@ -2646,6 +2667,7 @@ export async function dispatchCliqInbound(params: {
           to: deliverTo,
           isDm: !parsed.isGroup,
           onError: (err, info) => onError?.(err, info),
+          logger: getCliqDefaultLogger(),
         });
       } catch (err) {
         onError?.(err, { kind: "thinking-placeholder-cleanup" });
@@ -2668,6 +2690,7 @@ export async function dispatchCliqInbound(params: {
           to: deliverTo,
           isDm: !parsed.isGroup,
           onError: (err, info) => onError?.(err, info),
+          logger: getCliqDefaultLogger(),
         });
       } catch (err) {
         onError?.(err, { kind: "thinking-placeholder-cleanup" });
@@ -2815,6 +2838,7 @@ export async function dispatchCliqInbound(params: {
     await cleanupStrayPlaceholder(turnOutcome);
   }
   } finally {
+    activeConversationTurn?.finish();
     inFlightEventTurn?.finish();
   }
 }

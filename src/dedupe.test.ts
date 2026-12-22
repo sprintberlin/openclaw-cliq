@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   buildCliqDedupeKey,
+  beginCliqActiveConversationTurn,
   beginCliqContentTurn,
   beginCliqInFlightEventTurn,
   claimCliqMessage,
@@ -549,6 +550,81 @@ describe("beginCliqInFlightEventTurn (issue #363)", () => {
     ).toBeNull();
     expect(
       beginCliqInFlightEventTurn(parsed({ messageId: "evt:empty", text: "   ", attachments: [] }), account),
+    ).toBeNull();
+  });
+});
+
+describe("beginCliqActiveConversationTurn (issue #385)", () => {
+  beforeEach(() => {
+    resetCliqDedupeForTest();
+  });
+
+  it("tracks overlapping DM turns per (account, sessionKey, target) and clears idempotently", () => {
+    const first = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    });
+    expect(first?.hadActiveTurn).toBe(false);
+
+    const second = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    });
+    expect(second?.hadActiveTurn).toBe(true);
+
+    // Distinct user sharing sessionKey (e.g. dmScope: main), distinct session, or distinct account stay independent.
+    const otherTarget = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u2",
+    });
+    const otherSession = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u3",
+      target: "u1",
+    });
+    const otherAccount = beginCliqActiveConversationTurn({
+      accountId: "other",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    });
+    expect(otherTarget?.hadActiveTurn).toBe(false);
+    expect(otherSession?.hadActiveTurn).toBe(false);
+    expect(otherAccount?.hadActiveTurn).toBe(false);
+
+    // Calling finish twice on first must not drop second's slot.
+    first?.finish();
+    first?.finish();
+    const thirdWhileSecondActive = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    });
+    expect(thirdWhileSecondActive?.hadActiveTurn).toBe(true);
+
+    second?.finish();
+    thirdWhileSecondActive?.finish();
+    otherTarget?.finish();
+    otherSession?.finish();
+    otherAccount?.finish();
+
+    const sequential = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    });
+    expect(sequential?.hadActiveTurn).toBe(false);
+    sequential?.finish();
+  });
+
+  it("returns null when sessionKey or target is missing", () => {
+    expect(
+      beginCliqActiveConversationTurn({ accountId: "default", sessionKey: "", target: "u1" }),
+    ).toBeNull();
+    expect(
+      beginCliqActiveConversationTurn({ accountId: "default", sessionKey: "s1", target: "  " }),
     ).toBeNull();
   });
 });
