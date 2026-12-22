@@ -2,6 +2,7 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import {
   clearLiveEditProgressDraft,
   createLiveEditDeliver,
+  deleteLiveEditProgressDraft,
   deletePlaceholderDraft,
   getLiveEditDeliverStats,
   getLiveEditPlaceholderConsumed,
@@ -1179,6 +1180,34 @@ describe("createLiveEditDeliver — initialDraft (thinking placeholder)", () => 
     expect(fake.edits.at(-1)).toMatchObject({ messageId: "ph-1", text: " " });
     expect(fake.deletes).toHaveLength(0);
     expect(getLiveEditProgressDraftActive(deliver)).toBe(false);
+  });
+
+  it("deletes a progress draft first on silent NO_REPLY and falls back to editing when delete fails (#382)", async () => {
+    const deletable = makeFakeClient({ dmChatId: "chat-u1" });
+    const d1 = createLiveEditDeliver({
+      client: deletable,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+    });
+    await d1({ text: "Working" }, { progress: true });
+    await deleteLiveEditProgressDraft(d1);
+    expect(deletable.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
+    expect(deletable.edits).toHaveLength(0);
+    expect(getLiveEditProgressDraftActive(d1)).toBe(false);
+
+    const nonDeletable = makeFakeClient({ dmChatId: "chat-u1", deleteFails: true });
+    const d2 = createLiveEditDeliver({
+      client: nonDeletable,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+    });
+    await d2({ text: "Working" }, { progress: true });
+    await deleteLiveEditProgressDraft(d2);
+    expect(nonDeletable.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
+    expect(nonDeletable.edits.at(-1)).toMatchObject({ messageId: "m1", text: " " });
+    expect(getLiveEditProgressDraftActive(d2)).toBe(false);
   });
 
   it("reuses a thinking placeholder for progress and a shorter final", async () => {
