@@ -141,7 +141,7 @@ describe("inspectCliqBot — organization-visible, not subscribed", () => {
 describe("inspectCliqBot — reply/forward context via history recovery", () => {
   const url = "https://cliq.example.com/cliq/webhook";
 
-  it("reports history_recovery_configured and stays degraded as warn when replyContextRecovery is enabled with a user-context refresh token (#339)", async () => {
+  it("reports history_recovery_configured and passes without manual-test instructions when replyContextRecovery is enabled with a user-context refresh token (#339, #381)", async () => {
     const result = await inspectCliqBot({
       account: account({ replyContextRecovery: { enabled: true }, refreshToken: "refresh-token-value" }),
       publicWebhookUrl: url,
@@ -149,9 +149,30 @@ describe("inspectCliqBot — reply/forward context via history recovery", () => 
     });
     expect(result.handlerContentShapes.status).toBe("history_recovery_configured");
     const doctor = toCliqDoctorBotInspection(result);
-    expect(doctor.status).toBe("warn");
+    expect(doctor.status).toBe("pass");
+    expect(doctor.remediation).toBeUndefined();
     expect(doctor.evidence.join(" ")).toMatch(/history read is best-effort/i);
+    expect(doctor.evidence.join(" ")).not.toMatch(/isolated test bot|real-client|manual/i);
     expect(JSON.stringify(doctor)).not.toContain("refresh-token-value");
+  });
+
+  it("passes when handlers declare reply/quote and forwarded-message fields without asking for a manual check (#381)", async () => {
+    const declaredScript = handlerScript(
+      WEBHOOK_SECRET,
+      url,
+      'payload.put("handlerSchema", "v6");\npayload.put("eventId", eventId);\npayload.put("reply_to", reply_to);\npayload.put("forwarded_message", forwarded_message);\nresponse.put("eventId", eventId);\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}',
+    );
+    const result = await inspectCliqBot({
+      account: account(),
+      publicWebhookUrl: url,
+      reader: reader({ readHandlerScript: vi.fn(async () => ({ script: declaredScript })) }),
+    });
+    expect(result.handlerContentShapes.status).toBe("declared_unexercised");
+    const doctor = toCliqDoctorBotInspection(result);
+    expect(doctor.status).toBe("pass");
+    expect(doctor.remediation).toBeUndefined();
+    expect(doctor.evidence.join(" ")).toMatch(/static only/i);
+    expect(doctor.evidence.join(" ")).not.toMatch(/isolated test bot|real-client|manual/i);
   });
 
   it("stays degraded when recovery is enabled but no refresh token exists (runtime gate would be off)", async () => {
@@ -164,7 +185,7 @@ describe("inspectCliqBot — reply/forward context via history recovery", () => 
     expect(toCliqDoctorBotInspection(result).status).toBe("warn");
   });
 
-  it("stays degraded when recovery is not enabled and points at replyContextRecovery, not Bots.READ", async () => {
+  it("stays degraded when recovery is not enabled and points at replyContextRecovery without manual-test instructions", async () => {
     const result = await inspectCliqBot({
       account: account(),
       publicWebhookUrl: url,
@@ -175,6 +196,7 @@ describe("inspectCliqBot — reply/forward context via history recovery", () => 
     const remediation = doctor.remediation?.join(" ") ?? "";
     expect(remediation).toMatch(/replyContextRecovery/);
     expect(remediation).not.toMatch(/ZohoCliq\.Bots\.READ/);
+    expect(remediation).not.toMatch(/isolated test bot|real-client|manual/i);
   });
 
   it("does not let recovery hide a real handler failure or an unreadable handler", async () => {

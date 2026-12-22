@@ -128,7 +128,7 @@ function mostSpecificHandlerReadProblem(
  * diagnostic send API cannot create. `declared_unexercised` intentionally
  * does not mean a live Cliq reply or forward was delivered: it says only that
  * the read-back Deluge script names the payload fields the inbound parser can
- * consume. A real client must create those native relationships.
+ * consume.
  */
 export type CliqHandlerContentShapeCoverageStatus =
   | "history_recovery_configured"
@@ -254,13 +254,13 @@ export function inspectCliqHandlerContentShapeCoverage(
   if (options.historyRecovery) {
     return {
       status: "history_recovery_configured",
-      detail: `${detail}. History recovery is configured, but the history read is best-effort and can fail even on active chats, and no native reply/forward delivery has been verified`,
+      detail: `${detail}. History recovery is configured; the history read is best-effort and can fail even on active chats, and native reply/forward delivery is not exercised by this diagnostic`,
     };
   }
   if (everyShapeDeclared) {
     return {
       status: "declared_unexercised",
-      detail: `${detail}. Those declarations are static only: the doctor does not claim native reply/quote or forward delivery without a real-client check`,
+      detail: `${detail}. Those declarations are static only: the doctor does not claim native reply/quote or forward delivery is verified`,
     };
   }
   return {
