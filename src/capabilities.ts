@@ -131,7 +131,7 @@ export const CLIQ_CAPABILITIES: readonly CliqCapability[] = [
     unprobeableReason:
       "the only proof is posting a real channel message, which would be visible to the channel; the read-only doctor stage must not send. Use --outbound-test to exercise it deliberately.",
     missingHint:
-      "Channel @mention replies require the ZohoCliq.Channels.UPDATE scope on a user-context refresh token. Re-consent with this scope and re-run the authorization_code exchange (see README §3c).",
+      "v2 channel replies (apiVersion.channelPost='v2') and channel cards/media require the ZohoCliq.Channels.UPDATE scope on a user-context refresh token. Re-consent with this scope and re-run the authorization_code exchange (see README §3c).",
   },
   {
     id: "message_edit",
@@ -146,7 +146,7 @@ export const CLIQ_CAPABILITIES: readonly CliqCapability[] = [
     unprobeableReason:
       "the only proof is editing a real message, which requires an existing message id and mutates it. Exercised by the streaming/outbound send stage instead.",
     missingHint:
-      "Live-edit streaming previews require the ZohoCliq.Messages.UPDATE scope on a user-context refresh token. Re-consent with this scope and re-run the authorization_code exchange (see README §3c).",
+      "Live-edit streaming previews and progress drafts in DMs and channels require the ZohoCliq.Messages.UPDATE scope on a user-context refresh token. Re-consent with this scope and re-run the authorization_code exchange (see README §3c).",
   },
   // ── Runtime: Rich features (optional) ─────────────────────────────────
   {

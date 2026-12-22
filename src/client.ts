@@ -174,17 +174,17 @@ export type CliqApiVersion = "v2" | "v3";
 export type CliqApiFamily = "dmPost" | "channelPost" | "channelCard" | "delete";
 
 /**
- * Built-in per-family v3 defaults. Only `dmPost` defaults to `"v3"` — the v3
- * "Send a bot message" endpoint is the sole family where v3 is strictly
- * better (it returns the sent `message_id` + `chat_id` via `sync_message`,
- * unlocking the thinking-placeholder + DM live-edit-in-place paths that v2
- * DM cannot support). The other migratable families stay `"v2"` by default:
- * v3 channel text post returns no message id, v3 channel card posts as the
- * authenticated user (not the bot), and v3 delete offers no functional win.
+ * Built-in per-family v3 defaults. `dmPost` and `channelPost` default to
+ * `"v3"` because both send `sync_message: true` and return an editable
+ * `message_id` (DMs under `message_details.<userId>.{chat_id, message_id}`;
+ * channels as top-level `{ message_id }`), unlocking thinking placeholders and
+ * live in-place progress drafts in DMs and channels alike (issue #379). The
+ * other migratable families stay `"v2"` by default: v3 channel card posts as
+ * the authenticated user (not the bot), and v3 delete offers no functional win.
  */
 export const CLIQ_API_FAMILY_DEFAULTS: Record<CliqApiFamily, CliqApiVersion> = {
   dmPost: "v3",
-  channelPost: "v2",
+  channelPost: "v3",
   channelCard: "v2",
   delete: "v2",
 };
@@ -231,7 +231,7 @@ export function resolveCliqApiVersion(
  * built-in defaults). Unknown string values fall back to `undefined` (the
  * defaults); unknown object values are dropped. Never throws.
  */
-function normalizeCliqApiVersionConfig(
+export function normalizeCliqApiVersionConfig(
   raw: unknown,
 ): CliqApiVersionConfig | undefined {
   if (raw === undefined) return undefined;
@@ -255,8 +255,10 @@ function normalizeCliqApiVersionConfig(
 
 /**
  * Outbound endpoint families and their v3 readiness:
- *  - channel **text** posts → v3 available (opt-in via `apiVersion`).
- *  - bot **DM** posts → v3 available (opt-in via `apiVersion`); routes
+ *  - channel **text** posts → v3 default (override to `"v2"` via
+ *    `apiVersion`); sends `sync_message: true` so Zoho returns `{ message_id }`
+ *    for in-place edits (issue #379).
+ *  - bot **DM** posts → v3 default (override to `"v2"` via `apiVersion`); routes
  *    through the v3 "Send a bot message" endpoint
  *    `POST /api/v3/bots/{botId}/messages` with `userids` + `sync_message`
  *    (scope `ZohoCliq.Webhooks.CREATE` — same as v2 DMs, no refresh token).
@@ -290,15 +292,19 @@ function normalizeCliqApiVersionConfig(
  *    `Messages.DELETE`); the channel card/button family was migrated in its
  *    own increment (v3 Message Card `modern-inline`, scope `Channels.CREATE`).
  *
- * v3 channel text post: `POST /api/v3/channelsbyname/{name}/messages` with
- * body `{ text, reply_to?, sync_message? }` and the
- * `ZohoCliq.Webhooks.CREATE` scope (obtainable via `client_credentials` —
- * unlike the v2 channel endpoint, which requires `ZohoCliq.Channels.UPDATE`
- * and therefore a user-context refresh token). v3 returns `204 No response`
- * with no message id (live-edit recovers via the existing
- * `resolveChannelChatId` + `listChatMessages` path). v3 does NOT support a
- * `buttons` field (buttons moved to Message Cards in v3), so `sendCard`
- * stays on v2 regardless of `apiVersion`.
+ * v3 channel text post: `POST /api/v3/channelsbyname/{name}/messages?bot_unique_name={bot}`
+ * with body `{ text, reply_to?, sync_message: true }` and the
+ * `ZohoCliq.Webhooks.CREATE` scope (via `client_credentials` — unlike the v2
+ * channel endpoint, which requires `ZohoCliq.Channels.UPDATE` and a
+ * user-context refresh token; note: `client_credentials` for the v3 channel
+ * post is NOT yet proven live — see issue #379). With `sync_message: true`,
+ * Zoho answers HTTP 200 `{ message_id }` (URL-encoded, decoded once by
+ * `parseCliqMessageRef`); without it, Zoho answers 204 with no id. The chat
+ * id comes from the inbound turn's `chat.id` or `resolveChannelChatId`, and
+ * editing still uses `PUT /api/v2/chats/{chatId}/messages/{messageId}`
+ * (`ZohoCliq.Messages.UPDATE` on a user-context refresh token). v3 does NOT
+ * support a `buttons` field (buttons moved to Message Cards in v3), so
+ * `sendCard` stays on v2 regardless of `apiVersion`.
  */
 export interface CliqChannelConfig {
   /**
@@ -550,27 +556,31 @@ export interface CliqChannelConfig {
    * - `"v3"` (string) forces ALL migratable families to v3.
    * - `{ dmPost?, channelPost?, channelCard?, delete? }` overrides per-family;
    *   any family left unset falls back to the built-in default (`dmPost: "v3"`,
-   *   the rest `"v2"` — see {@link CLIQ_API_FAMILY_DEFAULTS}).
+   *   `channelPost: "v3"`, the rest `"v2"` — see {@link CLIQ_API_FAMILY_DEFAULTS}).
    *
-   * The default (unset) makes **bot DM posts use v3**
-   * (`POST /api/v3/bots/{botId}/messages` with `userids` + `sync_message`,
-   * scope `ZohoCliq.Webhooks.CREATE` via `client_credentials` — **no refresh
-   * token needed**) because v3 DM is the sole family where v3 is strictly
-   * better: the `sync_message` response carries the sent `message_id` +
-   * `chat_id` (under `message_details.<userId>`, URL-encoded —
-   * `parseCliqMessageRef` decodes once and the v2 edit URL builder encodes
-   * exactly once), unlocking the `thinking` placeholder + DM live-edit-in-
-   * place paths that v2 DM (which returns no message id) cannot support.
-   * To restore the v2 DM path on an org that rejects the v3 bot endpoint,
-   * set `apiVersion: { dmPost: "v2" }` (or the string `"v2"`).
+   * The default (unset) makes **bot DM posts and channel text posts use v3**:
+   * - `dmPost` → `POST /api/v3/bots/{botId}/messages` with `userids` +
+   *   `sync_message: true` (scope `ZohoCliq.Webhooks.CREATE` via
+   *   `client_credentials` — **no refresh token needed**). Returns
+   *   `message_id` + `chat_id` under `message_details.<userId>` (URL-encoded —
+   *   `parseCliqMessageRef` decodes once and the v2 edit URL builder encodes
+   *   exactly once), unlocking `thinking` placeholders + DM live-edit-in-place.
+   *   To restore v2 DMs on an org that rejects the v3 bot endpoint, set
+   *   `apiVersion: { dmPost: "v2" }` (or the string `"v2"`).
+   * - `channelPost` → `POST /api/v3/channelsbyname/{name}/messages?bot_unique_name={bot}`
+   *   with `{ text, sync_message: true }` (scope `ZohoCliq.Webhooks.CREATE`;
+   *   `client_credentials` is NOT yet proven live — issue #379). With
+   *   `sync_message: true`, Zoho returns HTTP 200 `{ message_id }` (decoded
+   *   once by `parseCliqMessageRef`), unlocking channel placeholders + live
+   *   in-place progress drafts when a `refreshToken` with
+   *   `ZohoCliq.Messages.UPDATE` is configured. To restore v2 channel posts,
+   *   set `apiVersion: { channelPost: "v2" }` (or the string `"v2"`).
    *
-   * The other families stay `"v2"` by default: v3 channel text post
-   * (`POST /api/v3/channelsbyname/{name}/messages`, `Webhooks.CREATE`) returns
-   * no message id; v3 channel card (`POST /api/v3/channels/{name}/message`,
-   * `Channels.CREATE`) posts as the authenticated user (not the bot); v3
-   * delete (`DELETE /api/v3/chats/{chatId}/messagess?message_ids=`,
-   * `Messages.DELETE`) offers no functional win. Flip each per-family only
-   * after verifying live.
+   * The other families stay `"v2"` by default: v3 channel card
+   * (`POST /api/v3/channels/{name}/message`, `Channels.CREATE`) posts as the
+   * authenticated user (not the bot); v3 delete
+   * (`DELETE /api/v3/chats/{chatId}/messagess?message_ids=`, `Messages.DELETE`)
+   * offers no functional win. Flip each per-family only after verifying live.
    *
    * Locked families (message edit, reactions, media posts, directory
    * listing, file download, channel-chat-id resolution, message list) stay
@@ -1775,7 +1785,7 @@ export function resolvePairingOwnerTarget(raw: string | undefined): NormalizedCl
  * malformed body — the caller treats a missing id as "send succeeded but no
  * ref".
  *
- * The v3 bot-DM `message_id` is URL-encoded (e.g. the raw value
+ * The v3 `sync_message` `message_id` (DM and channel) is URL-encoded (e.g. the raw value
  * `1783489987995%20224416859547` — `%20` = a space). We decode it ONCE here
  * so the downstream v2 edit/delete URL builder
  * (`PUT /api/v2/chats/{chatId}/messages/{messageId}`) encodes it exactly once
@@ -1826,8 +1836,8 @@ function parseCliqMessageRef(body: string): { messageId?: string; chatId?: strin
 }
 
 /**
- * Decode a Cliq message/chat id ONCE: the v3 bot-DM `sync_message` response
- * URL-encodes the `message_id` (e.g. `…995%20…547` — `%20` = a space) and the
+ * Decode a Cliq message/chat id ONCE: the v3 `sync_message` response (DM and
+ * channel) URL-encodes the `message_id` (e.g. `…995%20…547` — `%20` = a space) and the
  * downstream v2 edit/delete URL builder re-encodes via `encodeURIComponent`,
  * so a raw encoded value would double-encode to `%2520`. Decoding here yields
  * the raw id; `encodeURIComponent` then encodes it exactly once. A value with
@@ -2218,13 +2228,16 @@ export class CliqClient {
     // the channel path falls back to client_credentials (which will fail at
     // the API — i.e. DM-only setups keep working unchanged).
     //
-    // v3 channel text post (opt-in via apiVersion==="v3"): the v3 endpoint
-    // POST /api/v3/channelsbyname/{name}/messages uses the
-    // ZohoCliq.Webhooks.CREATE scope — which client_credentials CAN obtain
-    // — so a v3 channel text post does NOT require a refresh token. v3
-    // returns 204 No response (no message id); live-edit recovers via the
-    // existing resolveChannelChatId + listChatMessages path. v3 has no
-    // buttons field (sendCard stays v2).
+    // v3 channel text post (default; override via apiVersion: { channelPost: "v2" }):
+    // POST /api/v3/channelsbyname/{name}/messages?bot_unique_name={bot} uses
+    // the ZohoCliq.Webhooks.CREATE scope (`client_credentials` is NOT yet
+    // proven live for v3 channel posts — issue #379). Sending
+    // `sync_message: true` makes Zoho answer HTTP 200 `{ message_id }`
+    // (URL-encoded, decoded once by `parseCliqMessageRef`) instead of 204
+    // without an id. Editing still uses v2
+    // `PUT /api/v2/chats/{chatId}/messages/{messageId}` (`Messages.UPDATE` on
+    // a refresh token) with the inbound chat id or `resolveChannelChatId`.
+    // v3 has no buttons field (sendCard stays v2).
     //
     // v3 bot DM post (opt-in via apiVersion==="v3"): the v3 "Send a bot
     // message" endpoint POST /api/v3/bots/{botId}/messages also uses the

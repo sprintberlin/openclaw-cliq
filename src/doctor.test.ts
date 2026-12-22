@@ -624,4 +624,86 @@ describe("collectCliqPreviewWarnings — maintenance capabilities (issue #93)", 
     expect(joined).toContain("ZohoCliq.Messages.UPDATE");
     expect(joined).toMatch(/authorization_code exchange/i);
   });
+
+  it("warns when streaming is active, groups may be used, and channelPost resolves to v2 (issue #379)", () => {
+    for (const apiVersion of ["v2", { channelPost: "v2" }] as const) {
+      const warnings = collectCliqPreviewWarnings({
+        cfg: cfgWith({
+          clientId: "id",
+          clientSecret: "secret",
+          botId: "franzi",
+          webhookSecret: "wh",
+          refreshToken: "rt",
+          apiVersion,
+          streaming: { mode: "progress" },
+        }),
+        doctorFixCommand: "openclaw doctor --fix",
+      });
+      const joined = warnings.join("\n");
+      expect(joined).toContain('apiVersion.channelPost resolves to "v2"');
+      expect(joined).toContain('apiVersion.channelPost to "v3"');
+      expect(joined).toContain('streaming.mode to "off"');
+    }
+  });
+
+  it("does not warn about channelPost v2 when default v3 is used, groups are disabled, or streaming is off (issue #379)", () => {
+    const defaultV3 = collectCliqPreviewWarnings({
+      cfg: cfgWith({
+        clientId: "id",
+        clientSecret: "secret",
+        botId: "franzi",
+        webhookSecret: "wh",
+        refreshToken: "rt",
+        streaming: { mode: "progress" },
+      }),
+      doctorFixCommand: "openclaw doctor --fix",
+    });
+    expect(defaultV3.join("\n")).not.toContain('apiVersion.channelPost resolves to "v2"');
+
+    const groupsDisabled = collectCliqPreviewWarnings({
+      cfg: cfgWith({
+        clientId: "id",
+        clientSecret: "secret",
+        botId: "franzi",
+        webhookSecret: "wh",
+        refreshToken: "rt",
+        groupPolicy: "disabled",
+        apiVersion: { channelPost: "v2" },
+        streaming: { mode: "progress" },
+      }),
+      doctorFixCommand: "openclaw doctor --fix",
+    });
+    expect(groupsDisabled.join("\n")).not.toContain('apiVersion.channelPost resolves to "v2"');
+
+    const streamingOff = collectCliqPreviewWarnings({
+      cfg: cfgWith({
+        clientId: "id",
+        clientSecret: "secret",
+        botId: "franzi",
+        webhookSecret: "wh",
+        refreshToken: "rt",
+        apiVersion: { channelPost: "v2" },
+        streaming: { mode: "off" },
+      }),
+      doctorFixCommand: "openclaw doctor --fix",
+    });
+    expect(streamingOff.join("\n")).not.toContain('apiVersion.channelPost resolves to "v2"');
+  });
+
+  it("warns about channels and ZohoCliq.Messages.UPDATE when refreshToken is missing and groups may be used", () => {
+    const warnings = collectCliqPreviewWarnings({
+      cfg: cfgWith({
+        clientId: "id",
+        clientSecret: "secret",
+        botId: "franzi",
+        webhookSecret: "wh",
+        streaming: { mode: "progress" },
+      }),
+      doctorFixCommand: "openclaw doctor --fix",
+    });
+    const joined = warnings.join("\n");
+    expect(joined).toContain("DMs and channels");
+    expect(joined).toContain("ZohoCliq.Messages.UPDATE");
+    expect(joined).toContain("refreshToken");
+  });
 });

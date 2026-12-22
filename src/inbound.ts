@@ -2204,10 +2204,14 @@ export async function dispatchCliqInbound(params: {
           unmentionedPlaceholderAdmitted) &&
           Boolean(
             account.refreshToken &&
-            // Channel posts: v2 (id via history path) and v3 (`sync_message`
-            // returns the id, issue #379) both yield editable drafts.
-            (parsed.isGroup ||
-              resolveCliqApiVersion(account.apiVersion, "dmPost") === "v3"),
+            // Editable drafts need a message id: v3 DM/channel posts send
+            // `sync_message: true` (issue #379). On v2 channel posts keep
+            // progress active only when an uneditable placeholder was already
+            // posted so live-edit's bounded single-progress fallback still runs.
+            (parsed.isGroup
+              ? uneditableGroupPlaceholderSent ||
+                resolveCliqApiVersion(account.apiVersion, "channelPost") === "v3"
+              : resolveCliqApiVersion(account.apiVersion, "dmPost") === "v3"),
           ))),
     reasoningVisible: reasoningLevel === "stream",
     update: async (text, options) => {

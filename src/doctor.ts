@@ -13,7 +13,11 @@ import {
   findCliqDataCenterByOauthBase,
 } from "./region.js";
 import { hasConfiguredSecretInput } from "openclaw/plugin-sdk/secret-input-runtime";
-import { resolveCliqStreamingConfig } from "./client.js";
+import {
+  normalizeCliqApiVersionConfig,
+  resolveCliqApiVersion,
+  resolveCliqStreamingConfig,
+} from "./client.js";
 import { CLIQ_CAPABILITIES } from "./capabilities.js";
 import { CLIQ_ORGANIZATION_BOUNDARY_STATEMENT } from "./identity.js";
 
@@ -42,6 +46,14 @@ function asStringArray(value: unknown): string[] {
 
 function isWildcardAllowFrom(allowFrom: string[]): boolean {
   return allowFrom.some((entry) => entry.trim() === "*");
+}
+
+function groupMayBeUsed(section: Record<string, unknown>): boolean {
+  const raw =
+    typeof section.groupPolicy === "string"
+      ? section.groupPolicy.trim().toLowerCase()
+      : "";
+  return raw !== "disabled";
 }
 
 /**
@@ -117,13 +129,28 @@ function collectCliqPreviewWarnings(params: {
     hasConfiguredSecretInput(section.clientSecret) &&
     Boolean(section.botId);
   const streamingMode = resolveCliqStreamingConfig(streaming).mode;
+  const groupsEnabled = groupMayBeUsed(section);
+  const channelPostVersion = resolveCliqApiVersion(
+    normalizeCliqApiVersionConfig(section.apiVersion),
+    "channelPost",
+  );
   if (
     hasCoreCredentials &&
     streamingMode !== "off" &&
     !hasConfiguredSecretInput(section.refreshToken)
   ) {
     warnings.push(
-      `- channels.cliq: streaming.mode resolves to "${streamingMode}" but no refreshToken is configured. Live-edit of one Cliq response needs ZohoCliq.Messages.UPDATE on a user-context refresh token; without it, preview edits fall back to a normal final response. Set streaming.mode to "off" to keep a single final reply deliberately.`,
+      `- channels.cliq: streaming.mode resolves to "${streamingMode}" but no refreshToken is configured. Live-edit and progress drafts in DMs${groupsEnabled ? " and channels" : ""} need ZohoCliq.Messages.UPDATE on a user-context refresh token; without it, preview edits fall back to a normal final response. Configure refreshToken (with ZohoCliq.Messages.UPDATE via README §3c) or set streaming.mode to "off" to keep a single final reply deliberately.`,
+    );
+  }
+  if (
+    hasCoreCredentials &&
+    streamingMode !== "off" &&
+    groupsEnabled &&
+    channelPostVersion === "v2"
+  ) {
+    warnings.push(
+      `- channels.cliq: streaming.mode resolves to "${streamingMode}" and groups may be used, but apiVersion.channelPost resolves to "v2". v2 channel posts can return no message id, so live in-place progress drafts degrade to a single bounded fallback message. Remove the apiVersion "v2" override or set apiVersion.channelPost to "v3" (the default, which sends sync_message: true) for editable channel drafts, or set streaming.mode to "off" to opt out.`,
     );
   }
   // Both spellings present: the explicit `mode` wins, so a legacy `preview`
