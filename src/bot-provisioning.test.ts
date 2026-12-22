@@ -139,6 +139,56 @@ describe("buildCliqHandlerScript", () => {
     });
   });
 
+  describe("handler response isolation (issue #393)", () => {
+    it.each(["message_handler", "mention_handler"] as const)(
+      "%s never forwards the webhook HTTP body or user text into the returned response map",
+      (handlerType) => {
+        const body = buildCliqHandlerScript({
+          handlerType,
+          webhookUrl: URL_OK,
+          webhookSecret: SECRET,
+        });
+        // On 2xx, the response map holds only eventId (no message/text/reply_to/card).
+        const preTry = body.slice(0, body.indexOf("try\n{"));
+        const preTryPuts = [...preTry.matchAll(/response\.put\("([^"]+)"/g)].map((m) => m[1]);
+        expect(preTryPuts).toEqual(["eventId"]);
+
+        // The Deluge script inspects only delivery.get("responseCode") — never
+        // responseText or any HTTP body returned by /cliq/webhook.
+        expect(body).not.toMatch(/delivery\.get\("(?!responseCode")/);
+        expect(body).not.toMatch(/response\.put\([^)]*\bdelivery\b/);
+
+        // Every response.put across the entire script is either eventId or the
+        // fixed content-free fallback text referencing eventId.
+        const allPuts = [...body.matchAll(/response\.put\("([^"]+)",\s*([^;]+)\);/g)];
+        for (const [, key, valueExpr] of allPuts) {
+          if (key === "eventId") {
+            expect(valueExpr).toBe("eventId");
+          } else {
+            expect(key).toBe("text");
+            expect(valueExpr).toBe(
+              '"Your message could not be processed (Ref " + eventId + "). Please send it again."',
+            );
+          }
+        }
+      },
+    );
+
+    it.each(["participation_handler", "welcome_handler"] as const)(
+      "%s returns only eventId and never echoes message or delivery",
+      (handlerType) => {
+        const body = buildCliqHandlerScript({
+          handlerType,
+          webhookUrl: URL_OK,
+          webhookSecret: SECRET,
+        });
+        const allPuts = [...body.matchAll(/response\.put\("([^"]+)",\s*([^;]+)\);/g)];
+        expect(allPuts.map((m) => m[1])).toEqual(["eventId"]);
+        expect(allPuts[0]?.[2]).toBe("eventId");
+      },
+    );
+  });
+
   it("puts the static v3 schema marker in every generated handler without a new Deluge variable (#228)", () => {
     for (const handlerType of ["message_handler", "mention_handler", "welcome_handler"] as const) {
       const body = buildCliqHandlerScript({
