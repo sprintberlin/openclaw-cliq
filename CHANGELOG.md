@@ -11,6 +11,10 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+### Changed
+
+- Documented the #393 duplicate DM user-message investigation (`docs/learnings/182-duplicate-dm-user-messages-originate-upstream-of-bot-handler.md`, README §5, and ROADMAP Phase 5). Static audit and prior isolated live evidence rule out the webhook HTTP body, the generated Deluge handler's `eventId` return map (kept for #231 execution-log correlation; never echoes user text and silent on 200/204), outbound bot sends, and `parseCliqChatMessages` as causes of duplicate **user** messages with distinct ids straddling the bot draft. `equivalent_event_inflight` already suppresses the second turn before any reaction, placeholder, or reply; added a regression test locking the handler response isolation contract. Distinguishing client double-send vs Zoho-side ingestion duplication (and verifying `reply_to` on v3 bot DMs once native message ids are observed) remains a live isolated-bot check.
+
 ### Added
 
 - **Inbound native-id diagnostics and bounded redacted payload capture (#392).**

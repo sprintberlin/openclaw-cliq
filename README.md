@@ -901,6 +901,17 @@ return response;
 > also fails a matching handler that still omits `payload.put("eventId")`
 > or `response.put("eventId")` (issue #231 — without the echo every Zoho
 > execution row stays `output: "{}"`).
+> Note: if DM chat history shows the same **user** message twice with distinct
+> message ids ~0.6–1.2 s apart straddling the bot draft alongside
+> `inbound skipped: inflight (... detail=equivalent_event_inflight)` (#393),
+> the plugin already suppressed the second turn before sending any reaction,
+> placeholder, or reply. Neither the webhook HTTP body (`{"status":"received"}`
+> / `"ok"` — Deluge checks only `responseCode`), nor the handler's `eventId`
+> return map (bot context, never echoes user text, silent on 200/204 in prior
+> isolated tests), nor `listChatMessages` parsing can create a second user
+> message with a distinct id. Confirm client double-send vs Zoho-side
+> ingestion duplication by comparing both history entries (`sender`, `type`,
+> `id`, `time`) against Zoho's Bot execution log rows on an isolated test bot.
 > Alternatively, re-paste both handler scripts manually to pick up the
 > current generated contract.
 
