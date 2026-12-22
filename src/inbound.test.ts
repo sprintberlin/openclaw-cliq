@@ -6824,7 +6824,9 @@ describe("dispatchCliqInbound — complete streaming turns (issue #210)", () => 
       expect(latestProgress).not.toContain(
         "Reading very long source documentation filepath for inspection",
       );
-      expect(latestProgress.split("\n").filter(Boolean)).toHaveLength(4);
+      const progressLines = latestProgress.split("\n").filter(Boolean);
+      expect(progressLines.at(-1)).toMatch(/^_\d{2}:\d{2}:\d{2}_$/);
+      expect(progressLines.slice(0, -1)).toHaveLength(4);
       expect(latestProgress).toContain("✅ Read documentation carefully");
       expect(latestProgress).not.toContain("Initial plan");
 
@@ -8545,6 +8547,7 @@ describe("progress-mode single-message guarantee & in-flight Deluge retry (issue
 
   type ProgressTurnHandle = {
     replyOptions?: {
+      onPartialReply?: (payload: { text?: string }) => Promise<unknown>;
       onToolStart?: (payload: { name?: string }) => Promise<unknown>;
       onItemEvent?: (payload: { kind?: string; phase?: string; itemId?: string; progressText?: string }) => Promise<unknown>;
       onPlanUpdate?: (payload: { phase: "update"; explanation?: string; steps?: Array<{ step: string; status: "in_progress" | "completed" }> }) => Promise<unknown>;
@@ -8946,5 +8949,152 @@ describe("progress-mode single-message guarantee & in-flight Deluge retry (issue
     releaseStop?.();
     await Promise.all([s1, s2]);
     expect(abortDispatched).toEqual(["evt:stop-1", "evt:stop-2"]);
+  });
+
+  describe("progress draft last-update time line (issue #386)", () => {
+    const timeLineRe = /^_\d{2}:\d{2}:\d{2}_$/;
+
+    it("appends italic local time to progress edits only and omits it from placeholder and final reply", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date(2026, 11, 22, 15, 4, 5));
+        const client = makeProgressClient();
+        const runtime = makeProgressRuntime(async (turn) => {
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            explanation: "Reading repository files",
+            steps: [{ step: "Inspect config", status: "in_progress" }],
+          });
+          vi.setSystemTime(new Date(2026, 11, 22, 15, 4, 19));
+          await turn.replyOptions?.onItemEvent?.({
+            kind: "preamble",
+            phase: "end",
+            itemId: "pre-time-1",
+            progressText: "Writing summary",
+          });
+          await turn.delivery.deliver({ text: "Final clean answer." }, { kind: "final", final: true });
+        });
+
+        await dispatchCliqInbound({
+          runtime,
+          cfg,
+          account: progressAccount(),
+          parsed: parseCliqWebhookPayload(dmPayload({ eventId: "evt-time-1", message: "status" }))!,
+          client,
+        });
+
+        const sends = client.ops.filter((op) => op.op === "send");
+        const edits = client.ops.filter((op) => op.op === "edit");
+        expect(sends).toHaveLength(1);
+        expect(sends[0]?.text).toBe("💭 …");
+        expect(sends[0]?.text).not.toMatch(/_\d{2}:\d{2}:\d{2}_/);
+
+        expect(edits.length).toBeGreaterThanOrEqual(3);
+        expect(edits[0]?.text.split("\n").at(-1)).toBe("_15:04:05_");
+        expect(edits[1]?.text.split("\n").at(-1)).toBe("_15:04:19_");
+        expect(edits.at(-1)?.text).toBe("Final clean answer.");
+        expect(edits.at(-1)?.text).not.toMatch(/_\d{2}:\d{2}:\d{2}_/);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("omits the time line from failure notices, silent NO_REPLY cleanup, and partial previews", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date(2026, 11, 22, 8, 9, 10));
+
+        // Failure notice after a progress draft.
+        const failClient = makeProgressClient();
+        const failRuntime = makeProgressRuntime(async (turn) => {
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            steps: [{ step: "Working", status: "in_progress" }],
+          });
+          throw new Error("boom");
+        });
+        await expect(
+          dispatchCliqInbound({
+            runtime: failRuntime,
+            cfg,
+            account: progressAccount(),
+            parsed: parseCliqWebhookPayload(dmPayload({ eventId: "evt-time-fail", message: "fail" }))!,
+            client: failClient,
+          }),
+        ).rejects.toThrow("boom");
+        const failEdits = failClient.ops.filter((op) => op.op === "edit");
+        expect(failEdits[0]?.text.split("\n").at(-1)).toMatch(timeLineRe);
+        expect(failEdits.at(-1)?.text).toBe("⚠️ Couldn't process that message.");
+        expect(failEdits.at(-1)?.text).not.toMatch(/_\d{2}:\d{2}:\d{2}_/);
+
+        // Silent NO_REPLY cleanup after a progress draft (unmentioned always-on group turn,
+        // delete refused so it falls back to editing to " ").
+        const silentClient = makeProgressClient();
+        silentClient.deleteMessage.mockResolvedValueOnce(false);
+        const silentRuntime = makeProgressRuntime(async (turn) => {
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            steps: [{ step: "Checking", status: "in_progress" }],
+          });
+          return {
+            admission: { kind: "dispatch" },
+            dispatched: true,
+            dispatchResult: { deliberateSilentTerminalReply: true, queuedFinal: false, counts: {} },
+          };
+        });
+        await dispatchCliqInbound({
+          runtime: silentRuntime,
+          cfg,
+          account: {
+            ...progressAccount(),
+            allowFrom: ["u1"],
+            groups: { team: { requireMention: false } },
+          },
+          parsed: parseCliqWebhookPayload({
+            handler: "participation",
+            operation: "message_sent",
+            eventId: "evt-time-silent",
+            data: { message: "quiet check" },
+            user: { id: "u1", name: "User One" },
+            chat: {
+              id: "CT_team",
+              type: "channel",
+              chat_type: "channel",
+              channel_unique_name: "team",
+            },
+          })!,
+          client: silentClient,
+        });
+        const silentSends = silentClient.ops.filter((op) => op.op === "send");
+        const silentEdits = silentClient.ops.filter((op) => op.op === "edit");
+        expect(silentSends[0]?.text.split("\n").at(-1)).toMatch(timeLineRe);
+        expect(silentEdits.at(-1)?.text).toBe(" ");
+        expect(silentEdits.at(-1)?.text).not.toMatch(/_\d{2}:\d{2}:\d{2}_/);
+
+        // Partial preview mode never appends the progress time line.
+        const partialClient = makeProgressClient();
+        const partialRuntime = makeProgressRuntime(async (turn) => {
+          await turn.replyOptions?.onPartialReply?.({ text: "Draft answer text" });
+          await turn.delivery.deliver({ text: "Draft answer text complete." }, { kind: "final", final: true });
+        });
+        await dispatchCliqInbound({
+          runtime: partialRuntime,
+          cfg,
+          account: {
+            ...progressAccount(),
+            streaming: { mode: "partial", progress: {} },
+          },
+          parsed: parseCliqWebhookPayload(dmPayload({ eventId: "evt-time-partial", message: "partial" }))!,
+          client: partialClient,
+        });
+        for (const op of partialClient.ops) {
+          if (op.op === "send" || op.op === "edit") {
+            expect(op.text).not.toMatch(/_\d{2}:\d{2}:\d{2}_/);
+          }
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });
