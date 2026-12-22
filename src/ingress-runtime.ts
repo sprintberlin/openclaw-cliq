@@ -44,6 +44,18 @@ import {
   type ChannelIngressQueueClaim,
 } from "openclaw/plugin-sdk/channel-outbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
+import {
+  CLIQ_DEFAULT_ACCOUNT_ID,
+  resolveCliqConfig,
+  type ResolvedCliqAccount,
+} from "./client.js";
+import {
+  createCliqInboundDebouncer,
+  resolveCliqInboundDebounceMs,
+  shouldDebounceCliqInbound,
+  type CliqInboundDebouncer,
+} from "./inbound-debounce.js";
+import { formatCliqInboundSkip } from "./inbound-outcome.js";
 import type { CliqLogger } from "./logger.js";
 import type { CliqRuntime, ParsedCliqInbound } from "./inbound.js";
 
@@ -548,7 +560,102 @@ export class CliqIngressMonitorRegistry {
     this.consumerClosedMaxAttempts = Math.max(1, maxAttempts);
   }
 
-  constructor(private readonly surface: CliqIngressRuntimeSurface | null) {}
+  constructor(
+    private readonly surface: CliqIngressRuntimeSurface | null,
+    private readonly configProvider?: () => OpenClawConfig,
+    private readonly logger?: CliqLogger | null,
+  ) {}
+
+  private readonly debounceHandlers = new Map<
+    string,
+    {
+      deliver: CliqIngressDeliverFn;
+      handleFailure: (err: unknown) => Promise<unknown>;
+      accountSignal: AbortSignal;
+      receivedAtFallback: () => number;
+    }
+  >();
+
+  private readonly debouncer: CliqInboundDebouncer = createCliqInboundDebouncer({
+    resolveDebounceMs: () => {
+      if (!this.configProvider) return 0;
+      try {
+        return resolveCliqInboundDebounceMs(this.configProvider());
+      } catch {
+        return 0;
+      }
+    },
+    dispatchBatch: async ({ accountId, merged, lifecycle }) => {
+      const handler = this.debounceHandlers.get(accountId);
+      if (!handler) {
+        throw new Error(`cliq ingress debounce handler missing for account ${accountId}`);
+      }
+      const boundLifecycle = lifecycle
+        ? bindIngressLifecycleToReplyOptions({
+            abortSignal: lifecycle.abortSignal,
+            onAdopted: lifecycle.onAdopted,
+            onDeferred: lifecycle.onDeferred,
+            onDeferredHeartbeat: lifecycle.onDeferredHeartbeat,
+            onAdoptionFinalizing: lifecycle.onAdoptionFinalizing ?? (() => {}),
+            onFailed: lifecycle.onFailed,
+            onCancelled: lifecycle.onCancelled,
+            onAbandoned: lifecycle.onAbandoned,
+          }).turnAdoptionLifecycle
+        : (undefined as unknown as CliqTurnAdoptionLifecycle);
+      const outcome = await handler.deliver(
+        {
+          parsed: merged,
+          accountId,
+          receivedAt: handler.receivedAtFallback(),
+        },
+        boundLifecycle,
+        handler.accountSignal,
+      );
+      if (outcome.kind === "failed") {
+        throw outcome.error;
+      }
+    },
+    onDuplicateSkipped: (item) => {
+      this.logger?.warn?.(
+        formatCliqInboundSkip({
+          reason: "duplicate",
+          messageId: item.parsed.messageId,
+          senderId: item.parsed.senderId,
+          detail: "already_dispatched",
+        }),
+      );
+    },
+    onFlushError: (err, items) => {
+      const accountId = items[0]?.accountId;
+      if (!accountId) return;
+      const handler = this.debounceHandlers.get(accountId);
+      if (!handler || !isCliqConsumerClosedError(err)) return;
+      void handler.handleFailure(err).catch(() => {});
+    },
+  });
+
+  private resolveDebounceAccount(accountId: string): ResolvedCliqAccount {
+    if (this.configProvider) {
+      try {
+        return resolveCliqConfig(
+          this.configProvider(),
+          accountId === CLIQ_DEFAULT_ACCOUNT_ID ? null : accountId,
+        );
+      } catch {
+        // Minimal fallback for tests or partially configured accounts.
+      }
+    }
+    return {
+      accountId: accountId === CLIQ_DEFAULT_ACCOUNT_ID ? null : accountId,
+      botId: "",
+      selfSenderIds: [],
+    } as unknown as ResolvedCliqAccount;
+  }
+
+  /** Wait for any active debounced flushes to settle (tests / shutdown). */
+  async drainDebouncer(): Promise<void> {
+    await this.debouncer.drain();
+  }
 
   /** True when the runtime offers the durable queue surface at all. */
   hasDurableSurface(): boolean {
@@ -1013,6 +1120,42 @@ export class CliqIngressMonitorRegistry {
     }
     const codec = createCliqIngressPayloadCodec();
     const deliver = options.deliver ?? resolveDeliveryCallback();
+    const handleFailure = async (
+      err: unknown,
+    ): Promise<ChannelIngressMonitorDeliveryResult> => {
+      if (isCliqConsumerClosedError(err)) {
+        generation.closedConsumerFailures += 1;
+        const attempts = generation.closedConsumerFailures;
+        if (attempts >= this.consumerClosedMaxAttempts) {
+          console.warn(
+            `[cliq] consumer is closed persisted across ${attempts} ingress attempts for account ${accountId}; aborting wedged monitor generation instead of retrying.`,
+          );
+          generation.pendingOptions = undefined;
+          if (generation.phase !== "stopped") generation.phase = "stopping";
+          generation.controller.abort();
+          const liveSlot = this.monitors.get(accountId);
+          if (liveSlot && liveSlot.owner === generation) {
+            this.beginStop(accountId, liveSlot);
+          }
+          return { kind: "failed-retryable", error: err };
+        }
+        const delayMs = this.consumerClosedDelayMs(attempts);
+        await this.sleepUnlessAborted(delayMs, accountSignal);
+        return { kind: "failed-retryable", error: err };
+      }
+      generation.closedConsumerFailures = 0;
+      return { kind: "failed-retryable", error: err };
+    };
+    const onAccountAbortCancelDebounce = (): void => {
+      this.debouncer.cancelAccount(accountId);
+    };
+    accountSignal.addEventListener("abort", onAccountAbortCancelDebounce, { once: true });
+    this.debounceHandlers.set(accountId, {
+      deliver,
+      handleFailure,
+      accountSignal,
+      receivedAtFallback: () => Date.now(),
+    });
     const monitor = createChannelIngressMonitor<
       CliqIngressRawEvent,
       string,
@@ -1026,41 +1169,51 @@ export class CliqIngressMonitorRegistry {
         raw,
         lifecycle: ChannelIngressMonitorLifecycle,
       ): Promise<ChannelIngressMonitorDeliveryResult | void> => {
+        await holdDispatchForSmoke(raw.parsed.messageId, accountSignal);
+        if (this.debouncer.isAlreadyDispatched(accountId, raw.parsed)) {
+          this.logger?.warn?.(
+            formatCliqInboundSkip({
+              reason: "duplicate",
+              messageId: raw.parsed.messageId,
+              senderId: raw.parsed.senderId,
+              detail: "already_dispatched",
+            }),
+          );
+          await lifecycle.onAdopted();
+          return { kind: "completed" };
+        }
+        const debounceMs = this.debouncer.getDebounceMs();
+        const hasPendingBurst = this.debouncer.hasPendingForKey(accountId, raw.parsed);
+        const liveAccount =
+          debounceMs > 0 || hasPendingBurst
+            ? this.resolveDebounceAccount(accountId)
+            : null;
+        if (
+          liveAccount &&
+          ((debounceMs > 0 && shouldDebounceCliqInbound(raw.parsed, liveAccount)) ||
+            hasPendingBurst)
+        ) {
+          const enqueueOutcome = await this.debouncer.enqueue({
+            accountId,
+            parsed: raw.parsed,
+            account: liveAccount,
+            ingressLifecycle: lifecycle,
+          });
+          if (enqueueOutcome === "deferred") {
+            return { kind: "deferred" };
+          }
+          generation.closedConsumerFailures = 0;
+          return { kind: "completed" };
+        }
         const bound = bindIngressLifecycleToReplyOptions(
           lifecycle,
         ).turnAdoptionLifecycle;
-        await holdDispatchForSmoke(raw.parsed.messageId, accountSignal);
-        const handleFailure = async (
-          err: unknown,
-        ): Promise<ChannelIngressMonitorDeliveryResult> => {
-          if (isCliqConsumerClosedError(err)) {
-            generation.closedConsumerFailures += 1;
-            const attempts = generation.closedConsumerFailures;
-            if (attempts >= this.consumerClosedMaxAttempts) {
-              console.warn(
-                `[cliq] consumer is closed persisted across ${attempts} ingress attempts for account ${accountId}; aborting wedged monitor generation instead of retrying.`,
-              );
-              generation.pendingOptions = undefined;
-              if (generation.phase !== "stopped") generation.phase = "stopping";
-              generation.controller.abort();
-              const liveSlot = this.monitors.get(accountId);
-              if (liveSlot && liveSlot.owner === generation) {
-                this.beginStop(accountId, liveSlot);
-              }
-              return { kind: "failed-retryable", error: err };
-            }
-            const delayMs = this.consumerClosedDelayMs(attempts);
-            await this.sleepUnlessAborted(delayMs, accountSignal);
-            return { kind: "failed-retryable", error: err };
-          }
-          generation.closedConsumerFailures = 0;
-          return { kind: "failed-retryable", error: err };
-        };
         try {
           const outcome = await deliver(raw, bound, accountSignal);
           if (outcome.kind === "failed") {
             return await handleFailure(outcome.error);
           }
+          this.debouncer.markDispatched(accountId, [raw.parsed]);
           generation.closedConsumerFailures = 0;
           return { kind: "completed" };
         } catch (err) {
@@ -1069,7 +1222,9 @@ export class CliqIngressMonitorRegistry {
       },
       pollIntervalMs: 250,
       retention: "standard",
+      deferredClaims: "settle-on-abort",
       drain: {
+        deferredLaneOccupancy: "release",
         resolveNonRetryableFailure: resolveCliqIngressNonRetryableFailure,
       },
       admissionMode: "while-running",
@@ -1250,6 +1405,8 @@ export class CliqIngressMonitorRegistry {
     for (const generation of this.generations.values()) {
       this.retireGeneration(generation);
     }
+    this.debouncer.resetForTest();
+    this.debounceHandlers.clear();
     this.monitors.clear();
     this.generations.clear();
     this.transitions.clear();
@@ -1288,6 +1445,8 @@ export function configureCliqIngress(params: {
   globals = {
     registry: new CliqIngressMonitorRegistry(
       createCliqIngressRuntimeSurface(params.runtime),
+      params.config,
+      params.logger ?? null,
     ),
     runtime: params.runtime,
     config: params.config,
