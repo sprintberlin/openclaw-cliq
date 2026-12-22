@@ -34,28 +34,39 @@ const CLIQ_GENERATED_MULTIPART_FIELDS = new Set([
   "handler",
   "handlerSchema",
   "message",
+  "message_details",
   "user",
   "chat",
   "eventId",
   "event_id",
   "attachments",
   "mentions",
+  "links",
+  "location",
+  "data",
+  "time",
   "channel",
   "thread",
-  // Flat scalar fields of the v5 generated multipart attachment branch
-  // (issue #275): one stringPart per payload field instead of one ambiguous
-  // `payload.toString()` map literal.
+  // Flat scalar fields of the v5+ generated multipart attachment branch
+  // (issue #275 / #390): one stringPart per payload field instead of one
+  // ambiguous `payload.toString()` map literal.
   "userId",
   "userName",
   "chatId",
   "chatType",
+  "messageTime",
+  "messageId",
 ]);
 
 const CLIQ_GENERATED_MULTIPART_JSON_FIELDS = new Set([
+  "message_details",
   "user",
   "chat",
   "attachments",
   "mentions",
+  "links",
+  "location",
+  "data",
   "channel",
   "thread",
 ]);
@@ -385,6 +396,24 @@ function reconstructCliqPayloadFromFieldParts(parts: MultipartPart[]): unknown |
     chat = chatObj;
     delete value.chatId;
     delete value.chatType;
+  }
+
+  // v7 flat scalar message_details parts on the multipart attachment branch.
+  if (
+    !value.message_details &&
+    ((typeof value.messageTime === "string" && value.messageTime.trim()) ||
+      (typeof value.messageId === "string" && value.messageId.trim()))
+  ) {
+    const details: Record<string, unknown> = {};
+    if (typeof value.messageTime === "string" && value.messageTime.trim()) {
+      details.time = value.messageTime.trim();
+    }
+    if (typeof value.messageId === "string" && value.messageId.trim()) {
+      details.message = { id: value.messageId.trim() };
+    }
+    value.message_details = details;
+    delete value.messageTime;
+    delete value.messageId;
   }
 
   if (

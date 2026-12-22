@@ -510,7 +510,10 @@ describe("cliq doctor — stage 2 runtime", () => {
     const validHandlerScript = [
       `webhookUrl = "${WEBHOOK_URL}";`,
       `webhookSecret = "${WEBHOOK_SECRET}";`,
-      'payload.put("handlerSchema", "v6");',
+      'payload.put("handlerSchema", "v7");',
+      'payload.put("message_details", message_details);',
+      'payload.put("data", data);',
+      'payload.put("time", data.get("time"));',
       'payload.put("eventId", eventId);',
       'response.put("eventId", eventId);',
       "delivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];",
@@ -864,7 +867,7 @@ describe("cliq doctor — adopt a verified handler URL (issue #172)", () => {
   const HANDLER_URL = "https://agent.example.com/cliq/webhook";
 
   function handlerScript(url = HANDLER_URL, secret = WEBHOOK_SECRET): string {
-    return `webhookUrl = "${url}";\nwebhookSecret = "${secret}";\npayload.put("handlerSchema", "v6");\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\npayload = Map();\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`;
+    return `webhookUrl = "${url}";\nwebhookSecret = "${secret}";\npayload.put("handlerSchema", "v7");\npayload.put("message_details", message_details);\npayload.put("data", data);\npayload.put("time", data.get("time"));\npayload.put("eventId", eventId);\nresponse.put("eventId", eventId);\npayload = Map();\ndelivery = invokeUrl [url: webhookUrl type: POST body: payload headers: headers detailed: true];\nif (delivery.get("responseCode") < 200 || delivery.get("responseCode") > 299)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}\ntry\n{\n}\ncatch (e)\n{\n    response = Map();\n    response.put("text", "Your message could not be processed (Ref " + eventId + "). Please send it again.");\n}`;
   }
 
   function handlerClient(scriptBody: string = handlerScript()): CliqDoctorClient {

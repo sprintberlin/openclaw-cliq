@@ -14,6 +14,7 @@ import type {
 } from "./client.js";
 import { isCliqBotReadFailure } from "./client.js";
 import { resolveCliqInternalBotId } from "./bot-id.js";
+import { CLIQ_HANDLER_SCHEMA_VERSION } from "./handler-schema.js";
 export type {
   CliqBotReadFailure,
   CliqBotRecord,
@@ -287,7 +288,7 @@ export function toCliqDoctorBotInspection(
           ? ["Activate the configured bot in Zoho Cliq before testing first contact."]
           : [
               "Review the redacted handler conflict and require confirmation before changing Zoho-held code.",
-              "The Zoho-held handler script is stale (handlerSchema must be v6): a plugin upgrade or gateway restart does NOT rewrite it. Run `openclaw cliq provision --handlers` (or the confirmation-gated handler repair in `openclaw setup`) to update the stored Message and Mention handlers.",
+              `The Zoho-held handler script is stale (handlerSchema must be ${CLIQ_HANDLER_SCHEMA_VERSION}): a plugin upgrade or gateway restart does NOT rewrite it. Run \`openclaw cliq provision --handlers\` (or the confirmation-gated handler repair in \`openclaw setup\`) to update the stored Message and Mention handlers.`,
             ],
     };
   }

@@ -83,6 +83,7 @@ import {
   CLIQ_ROUTE_HEADER_VALUE,
 } from "./src/webhook-route-check.js";
 import { warnCliqHandlerSchemaCompatibility } from "./src/handler-schema.js";
+import { recordCliqInboundIdObservation } from "./src/inbound-id-store.js";
 
 function readConfiguredCliqWebhookUrl(config: OpenClawConfig): string | undefined {
   const channels = (config as unknown as { channels?: Record<string, unknown> }).channels;
@@ -626,6 +627,23 @@ export default defineChannelPluginEntry({
             ),
           );
         }
+
+        // One redacted debug line per inbound event naming which native id
+        // source resolved (field name or "none") without logging any id value
+        // or message content (issue #390). Also persist coarse transition-only
+        // stats so `openclaw cliq doctor` can report whether a native id was seen.
+        const safeHandler =
+          parsed.handler && /^[a-z0-9_-]{1,32}$/i.test(parsed.handler)
+            ? parsed.handler
+            : "unknown";
+        const idSource = parsed.nativeMessageIdSource ?? "none";
+        api.logger.debug?.(
+          `[cliq] inbound id source: source=${idSource} hasNativeId=${Boolean(parsed.nativeMessageId)} handler=${safeHandler} chatType=${parsed.isGroup ? "group" : "dm"} schema=${parsed.handlerSchema ?? "missing"}`,
+        );
+        recordCliqInboundIdObservation({
+          accountId: account.accountId,
+          source: idSource,
+        });
 
         // A Zoho handler is separately stored code: an older handler must
         // remain able to deliver its ordinary text, but its contract lag must

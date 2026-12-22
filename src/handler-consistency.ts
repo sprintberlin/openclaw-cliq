@@ -169,6 +169,15 @@ const CLIQ_BASE_INBOUND_PAYLOAD_FIELDS = [
   "eventId",
 ] as const;
 
+export const CLIQ_EXTENDED_INBOUND_PAYLOAD_FIELDS = [
+  "message_details",
+  "mentions",
+  "links",
+  "location",
+  "data",
+  "time",
+] as const;
+
 /**
  * Read the literal keys a Deluge handler puts into the outbound webhook map.
  * This is deliberately a narrow template check: dynamically-computed keys or
@@ -210,6 +219,7 @@ export function inspectCliqHandlerContentShapeCoverage(
   const declarations: Array<{
     label: string;
     base: string;
+    extended: string;
     reply: string;
     forward: string;
     hasReply: boolean;
@@ -228,6 +238,7 @@ export function inspectCliqHandlerContentShapeCoverage(
     declarations.push({
       label,
       base: describeDeclaredFields(keys, CLIQ_BASE_INBOUND_PAYLOAD_FIELDS),
+      extended: describeDeclaredFields(keys, CLIQ_EXTENDED_INBOUND_PAYLOAD_FIELDS),
       reply,
       forward,
       hasReply: reply !== "none",
@@ -245,7 +256,7 @@ export function inspectCliqHandlerContentShapeCoverage(
   const detail = declarations
     .map(
       (item) =>
-        `${item.label} declares base fields [${item.base}], reply/quote fields [${item.reply}], and forwarded-message fields [${item.forward}]`,
+        `${item.label} declares base fields [${item.base}], extended fields [${item.extended}], reply/quote fields [${item.reply}], and forwarded-message fields [${item.forward}]`,
     )
     .join("; ");
   const everyShapeDeclared = declarations.length > 0 && declarations.every(
@@ -324,7 +335,23 @@ export function hasDelugeMultipartFiles(script: string): boolean {
 }
 
 
-/** Recognise the v6 Message/Mention delivery fallback in a Zoho-held script.
+/** Recognise the v7 full-payload forwarding contract in a Zoho-held script.
+ * Message and Mention handlers must forward `message_details`; Participation
+ * handlers must forward `data` (and `time`). Ignores comment lines.
+ */
+export function hasCliqFullPayloadForwarding(script: string, type: string): boolean {
+  const source = script.replace(/^\s*\/\/[^\n]*/gm, "");
+  const keys = extractDelugePayloadPutKeys(source);
+  if (type === "message_handler" || type === "mention_handler") {
+    return keys.has("message_details");
+  }
+  if (type === "participation_handler") {
+    return keys.has("data") && keys.has("time");
+  }
+  return true;
+}
+
+/** Recognise the v6+ Message/Mention delivery fallback in a Zoho-held script.
  * The marker alone is not proof that the handler checks webhook failures.
  * Accept Zoho whitespace/case formatting, but not a comment-only marker.
  */
@@ -461,7 +488,13 @@ export function checkCliqHandlerConsistency(
     if (handlerSecret !== null &&
       extractDelugePayloadPutStringLiteral(handler.script, CLIQ_HANDLER_SCHEMA_FIELD) === CLIQ_HANDLER_SCHEMA_VERSION &&
       !hasCliqDeliveryFailureFallback(handler.script, handler.type)) {
-      failures.push(`${label} lacks the v6 webhook status/exception fallback; run "openclaw cliq provision --handlers" (or openclaw setup, or the confirmation-gated handler repair) to update it`);
+      failures.push(`${label} lacks the webhook status/exception fallback; run "openclaw cliq provision --handlers" (or openclaw setup, or the confirmation-gated handler repair) to update it`);
+    }
+
+    if (handlerSecret !== null &&
+      extractDelugePayloadPutStringLiteral(handler.script, CLIQ_HANDLER_SCHEMA_FIELD) === CLIQ_HANDLER_SCHEMA_VERSION &&
+      !hasCliqFullPayloadForwarding(handler.script, handler.type)) {
+      failures.push(`${label} lacks the ${CLIQ_HANDLER_SCHEMA_VERSION} full payload forwarding fields (message_details for Message/Mention; data and time for Participation); run "openclaw cliq provision --handlers" (or openclaw setup, or the confirmation-gated handler repair) to update it`);
     }
 
     if (
@@ -527,10 +560,11 @@ export function checkCliqHandlerConsistency(
       }
       const schema = extractDelugePayloadPutStringLiteral(script, CLIQ_HANDLER_SCHEMA_FIELD);
       const fallback = hasCliqDeliveryFailureFallback(script, handler.type);
-      if (schema === CLIQ_HANDLER_SCHEMA_VERSION && fallback) {
-        return `${label} serialization/failure-response contract: present (handlerSchema ${schema}, failure fallback present)`;
+      const fullPayload = hasCliqFullPayloadForwarding(script, handler.type);
+      if (schema === CLIQ_HANDLER_SCHEMA_VERSION && fallback && fullPayload) {
+        return `${label} serialization/failure-response contract: present (handlerSchema ${schema}, failure fallback present, full payload fields present)`;
       }
-      return `${label} serialization/failure-response contract: stale (handlerSchema ${schema ?? "absent"}, failure fallback ${fallback ? "present" : "absent"})`;
+      return `${label} serialization/failure-response contract: stale (handlerSchema ${schema ?? "absent"}, failure fallback ${fallback ? "present" : "absent"}, full payload fields ${fullPayload ? "present" : "absent"})`;
     });
   if (
     skips.length === 0 &&
