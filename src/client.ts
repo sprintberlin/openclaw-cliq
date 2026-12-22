@@ -26,6 +26,10 @@ import {
   findCliqDataCenterByApiDomain,
 } from "./region.js";
 import { normalizeCliqAttachment } from "./attachment-normalization.js";
+import {
+  normalizeCliqDebugCaptureConfig,
+  type CliqDebugCapturePayloadsConfig,
+} from "./inbound-payload-capture.js";
 
 const EU_API_BASE = "https://cliq.zoho.eu";
 const EU_OAUTH_BASE = "https://accounts.zoho.eu";
@@ -513,6 +517,17 @@ export interface CliqChannelConfig {
    */
   ackReaction?: string;
   /**
+   * Opt-in bounded diagnostic capture of redacted inbound webhook payloads
+   * (`channels.cliq.debugCapturePayloads`, issue #392). Disabled by default;
+   * requires both `enabled: true` and `maxEvents` (1..20) and auto-disables
+   * after `maxEvents` files are written under `<stateDir>/cliq/debug-captures/`
+   * with mode 600.
+   */
+  debugCapturePayloads?: {
+    enabled?: boolean;
+    maxEvents?: number;
+  };
+  /**
     * Instant acknowledgement / "thinking" placeholder. When `mode === "placeholder"`
     * (or `"card"`) and a `refreshToken` is configured, the inbound path posts
     * a lightweight placeholder immediately, then the first `deliver` edits
@@ -948,6 +963,11 @@ export interface ResolvedCliqAccount {
    */
   ackReaction?: string;
   /**
+   * Normalized opt-in diagnostic capture config (`channels.cliq.debugCapturePayloads`),
+   * or `undefined` when disabled or invalid (fail-closed, issue #392).
+   */
+  debugCapturePayloads?: CliqDebugCapturePayloadsConfig;
+  /**
    * Resolved instant-acknowledgement config. `mode` defaults to `"placeholder"`; `text`
    * defaults to {@link DEFAULT_CLIQ_THINKING_TEXT} when `mode === "placeholder"`
    * and to {@link DEFAULT_CLIQ_THINKING_CARD_TEXT} when `mode === "card"`.
@@ -1085,6 +1105,7 @@ export function resolveCliqConfig(
       typeof section?.ackReaction === "string"
         ? section.ackReaction.trim()
         : DEFAULT_CLIQ_ACK_REACTION,
+    debugCapturePayloads: normalizeCliqDebugCaptureConfig(section?.debugCapturePayloads),
     thinking: {
       mode: section?.thinking?.mode === "off"
         ? "off"

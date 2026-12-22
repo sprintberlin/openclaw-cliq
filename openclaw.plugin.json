@@ -594,6 +594,21 @@
         "type": "string",
         "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
       },
+      "debugCapturePayloads": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "maxEvents": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          }
+        },
+        "description": "Opt-in bounded capture of redacted inbound webhook payloads (default off). Requires both enabled: true and maxEvents (1..20); auto-disables after maxEvents events under <stateDir>/cliq/debug-captures/ (mode 600)."
+      },
       "thinking": {
         "type": "object",
         "additionalProperties": false,
@@ -1357,6 +1372,21 @@
             "ackReaction": {
               "type": "string",
               "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
+            },
+            "debugCapturePayloads": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "maxEvents": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 20
+                }
+              },
+              "description": "Opt-in bounded capture of redacted inbound webhook payloads (default off). Requires both enabled: true and maxEvents (1..20); auto-disables after maxEvents events under <stateDir>/cliq/debug-captures/ (mode 600)."
             },
             "thinking": {
               "type": "object",
@@ -2182,6 +2212,21 @@
             "type": "string",
             "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
           },
+          "debugCapturePayloads": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "maxEvents": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20
+              }
+            },
+            "description": "Opt-in bounded capture of redacted inbound webhook payloads (default off). Requires both enabled: true and maxEvents (1..20); auto-disables after maxEvents events under <stateDir>/cliq/debug-captures/ (mode 600)."
+          },
           "thinking": {
             "type": "object",
             "additionalProperties": false,
@@ -2945,6 +2990,21 @@
                 "ackReaction": {
                   "type": "string",
                   "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
+                },
+                "debugCapturePayloads": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "maxEvents": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 20
+                    }
+                  },
+                  "description": "Opt-in bounded capture of redacted inbound webhook payloads (default off). Requires both enabled: true and maxEvents (1..20); auto-disables after maxEvents events under <stateDir>/cliq/debug-captures/ (mode 600)."
                 },
                 "thinking": {
                   "type": "object",

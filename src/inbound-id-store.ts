@@ -127,9 +127,13 @@ function writeStoreAtomic(path: string, store: CliqInboundIdStoreFile): void {
 
 /** Process-local memory so repeated events of the same source do not rewrite disk. */
 const memoryCache = new Map<string, CliqInboundIdStoreFile>();
+/** Last disk write timestamp per store+account so doctor sees fresh counters without hammering disk. */
+const lastPersistedAt = new Map<string, number>();
+const PERIODIC_PERSIST_MS = 60_000;
 
 export function resetCliqInboundIdStoreCacheForTest(): void {
   memoryCache.clear();
+  lastPersistedAt.clear();
 }
 
 export function readCliqInboundIdObservation(params: {
@@ -166,8 +170,13 @@ export function recordCliqInboundIdObservation(params: {
     const isNewSource = prev === undefined || prev.sources[params.source] === undefined;
     const sourceChanged = prev?.lastSource !== params.source;
     const nativeFlipped = hasNative && !prev?.nativeSeen;
+    const now = params.now ?? new Date();
+    const nowMs = now.getTime();
+    const persistKey = `${path}\0${key}`;
+    const lastWriteMs = lastPersistedAt.get(persistKey) ?? 0;
+    const periodicDue = nowMs - lastWriteMs >= PERIODIC_PERSIST_MS;
     const next: CliqAccountIdObservation = {
-      lastSeenAt: (params.now ?? new Date()).toISOString(),
+      lastSeenAt: now.toISOString(),
       lastSource: params.source,
       nativeSeen: Boolean(prev?.nativeSeen) || hasNative,
       sources: {
@@ -177,8 +186,9 @@ export function recordCliqInboundIdObservation(params: {
     };
     store.accounts[key] = next;
     memoryCache.set(path, store);
-    if (isNewAccount || isNewSource || sourceChanged || nativeFlipped) {
+    if (isNewAccount || isNewSource || sourceChanged || nativeFlipped || periodicDue) {
       writeStoreAtomic(path, store);
+      lastPersistedAt.set(persistKey, nowMs);
     }
   } catch {
     // Observability must never fail an inbound webhook turn.
@@ -195,8 +205,9 @@ export function formatCliqInboundIdObservation(
     .filter(([, count]) => typeof count === "number" && count > 0)
     .map(([source, count]) => `${source}=${count}`)
     .join(", ");
+  const lastSeenPart = observation.lastSeenAt ? `, lastSeenAt=${observation.lastSeenAt}` : "";
   if (observation.nativeSeen) {
-    return `native message id observation: seen (last source=${observation.lastSource}, sources: ${sources || "none"})`;
+    return `native message id observation: seen (last source=${observation.lastSource}${lastSeenPart}, sources: ${sources || "none"})`;
   }
-  return `native message id observation: not seen (last source=${observation.lastSource}, sources: ${sources || "none"})`;
+  return `native message id observation: not seen (last source=${observation.lastSource}${lastSeenPart}, sources: ${sources || "none"})`;
 }

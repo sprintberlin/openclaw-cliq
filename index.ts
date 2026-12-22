@@ -84,6 +84,7 @@ import {
 } from "./src/webhook-route-check.js";
 import { warnCliqHandlerSchemaCompatibility } from "./src/handler-schema.js";
 import { recordCliqInboundIdObservation } from "./src/inbound-id-store.js";
+import { captureCliqRedactedPayload } from "./src/inbound-payload-capture.js";
 
 function readConfiguredCliqWebhookUrl(config: OpenClawConfig): string | undefined {
   const channels = (config as unknown as { channels?: Record<string, unknown> }).channels;
@@ -644,6 +645,20 @@ export default defineChannelPluginEntry({
           accountId: account.accountId,
           source: idSource,
         });
+        const captureResult = captureCliqRedactedPayload({
+          config: account.debugCapturePayloads,
+          accountId: account.accountId,
+          payload: body.value,
+          handler: safeHandler,
+          handlerSchema: parsed.handlerSchemaVersion ?? parsed.handlerSchema,
+          nativeMessageIdSource: idSource,
+          repaired: body.repaired,
+        });
+        if (captureResult.captured && captureResult.autoDisabled) {
+          api.logger.warn?.(
+            `[cliq] debugCapturePayloads reached maxEvents=${captureResult.maxEvents} and auto-disabled; remove channels.cliq.debugCapturePayloads from config`,
+          );
+        }
 
         // A Zoho handler is separately stored code: an older handler must
         // remain able to deliver its ordinary text, but its contract lag must
