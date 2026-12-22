@@ -82,6 +82,11 @@ import {
   CLIQ_ROUTE_HEADER,
   CLIQ_ROUTE_HEADER_VALUE,
 } from "./src/webhook-route-check.js";
+import {
+  createCliqInboundDebouncer,
+  resolveCliqInboundDebounceMs,
+  shouldDebounceCliqInbound,
+} from "./src/inbound-debounce.js";
 import { warnCliqHandlerSchemaCompatibility } from "./src/handler-schema.js";
 import { recordCliqInboundIdObservation } from "./src/inbound-id-store.js";
 import { captureCliqRedactedPayload } from "./src/inbound-payload-capture.js";
@@ -353,6 +358,46 @@ export default defineChannelPluginEntry({
       runtime: (api as unknown as { runtime: CliqRuntime }).runtime,
       config: () => api.config as OpenClawConfig,
       logger: api.logger,
+    });
+    // Pre-queue DM debouncer (issue #388): honors
+    // `messages.inbound.byChannel.cliq` on blocking `after_dispatch` and
+    // pre-queue fallback paths as well. Durable-ingress paths debounce inside
+    // `CliqIngressMonitorRegistry` (after SQLite admission, before dispatch).
+    const preQueueDebouncer = createCliqInboundDebouncer({
+      resolveDebounceMs: () =>
+        resolveCliqInboundDebounceMs(api.config as OpenClawConfig),
+      dispatchBatch: async ({ accountId, account: liveAccount, merged }) => {
+        const ingress = getCliqIngressMonitorRegistry();
+        await dispatchCliqInbound({
+          runtime: (api as unknown as { runtime: CliqRuntime }).runtime,
+          cfg: api.config as OpenClawConfig,
+          account: liveAccount,
+          parsed: merged,
+          onError: (err, info) => {
+            if (isCliqHistoryReadErrorKind(info.kind)) {
+              api.logger.warn?.(
+                formatCliqHistoryReadFailure(err, {
+                  kind: info.kind,
+                  chatType: merged.isGroup ? "group" : "dm",
+                }),
+              );
+              return;
+            }
+            api.logger.error?.(formatCliqDeliveryFailure(err, info));
+          },
+          accountAbortSignal: ingress.getAccountAbortSignal(accountId),
+        });
+      },
+      onDuplicateSkipped: (item) => {
+        api.logger.warn?.(
+          formatCliqInboundSkip({
+            reason: "duplicate",
+            messageId: item.parsed.messageId,
+            senderId: item.parsed.senderId,
+            detail: "already_dispatched",
+          }),
+        );
+      },
     });
     // Delivery seam used by the monitor's drain when it claims a queued
     // event: dispatch through the existing pipeline with the Core
@@ -1134,21 +1179,55 @@ export default defineChannelPluginEntry({
 
         let dispatchPromise: Promise<void> | undefined;
         const accountAbortSignal = ingress.getAccountAbortSignal(ingressAccountId);
+        const debounceMs = preQueueDebouncer.getDebounceMs();
+        const usePreQueueDebounce =
+          (debounceMs > 0 && shouldDebounceCliqInbound(parsed, account)) ||
+          preQueueDebouncer.hasPendingForKey(ingressAccountId, parsed);
         const dispatch = (): Promise<void> => {
-          dispatchPromise ??= dispatchCliqInbound({
-            runtime,
-            cfg,
-            account,
-            parsed,
-            onError: onInboundError,
-            accountAbortSignal,
-          }).then((result) => {
-            void commitCliqMessage(claim?.key ?? null);
-            return result;
-          }, (err) => {
-            releaseCliqMessage(claim?.key ?? null, err);
-            throw err;
-          });
+          dispatchPromise ??= (async () => {
+            if (preQueueDebouncer.isAlreadyDispatched(ingressAccountId, parsed)) {
+              api.logger.warn?.(
+                formatCliqInboundSkip({
+                  reason: "duplicate",
+                  messageId: parsed.messageId,
+                  senderId: parsed.senderId,
+                  detail: "already_dispatched",
+                }),
+              );
+              void commitCliqMessage(claim?.key ?? null);
+              return;
+            }
+            if (usePreQueueDebounce) {
+              const runItem = {
+                accountId: ingressAccountId,
+                parsed,
+                account,
+                onCommitted: () => void commitCliqMessage(claim?.key ?? null),
+                onFailed: (err: unknown) => releaseCliqMessage(claim?.key ?? null, err),
+              };
+              if (legacyImmediate) {
+                await preQueueDebouncer.enqueue(runItem);
+                return;
+              }
+              await preQueueDebouncer.enqueueAndWait(runItem);
+              return;
+            }
+            try {
+              await dispatchCliqInbound({
+                runtime,
+                cfg,
+                account,
+                parsed,
+                onError: onInboundError,
+                accountAbortSignal,
+              });
+              preQueueDebouncer.markDispatched(ingressAccountId, [parsed]);
+              void commitCliqMessage(claim?.key ?? null);
+            } catch (err) {
+              releaseCliqMessage(claim?.key ?? null, err);
+              throw err;
+            }
+          })();
           return dispatchPromise;
         };
 
