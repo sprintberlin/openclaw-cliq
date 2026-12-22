@@ -25,6 +25,7 @@ import { observeCliqOutboundSends } from "./activity.js";
 import {
   clearLiveEditProgressDraft,
   createLiveEditDeliver,
+  deleteLiveEditProgressDraft,
   deletePlaceholderDraft,
   editStatusCardPhase,
   getLiveEditPlaceholderConsumed,
@@ -1284,6 +1285,34 @@ export function cliqUnmentionedPlaceholderAdmitted(
 }
 
 /**
+ * Whether a lazy live progress draft may be activated for an unmentioned
+ * always-on group turn without posting an eager thinking placeholder (#382).
+ *
+ * Unlike {@link cliqUnmentionedPlaceholderAdmitted} (which re-admits the eager
+ * `💭 …` placeholder only under `thinking.unmentioned: "allowlist"`, #311),
+ * this enables Core's progress-draft compositor by default for trusted
+ * HUMAN senders: on `allowFrom` (incl. `*`), the SDK allow-from store, or
+ * pairing-approved. Nothing is posted while the model may still emit an
+ * immediate `NO_REPLY`; the draft is created only once Core emits a progress
+ * update past its start gate and is edited in place into the final reply.
+ * Bot senders (`botId` / `botName` / `ownSenderIds` / `selfSenderIds`) and
+ * unlisted senders never qualify (#283 / #285 ping-pong guard).
+ */
+export function cliqUnmentionedProgressAdmitted(
+  parsed: ParsedCliqInbound,
+  account: ResolvedCliqAccount,
+  options?: { sdkAllowFrom?: Array<string | number> },
+): boolean {
+  if (!isCliqUnmentionedGroupTurn(parsed, account)) return false;
+  if (isCliqSelfMessage(parsed, account).self) return false;
+  return (
+    isCliqSenderAllowed(parsed.senderId, account.allowFrom) ||
+    isCliqSenderAllowed(parsed.senderId, options?.sdkAllowFrom) ||
+    isCliqSenderApproved(parsed.senderId, account)
+  );
+}
+
+/**
  * Resolve the effective #316 policy: per-channel `commandUnmentioned` wins,
  * then the `*` entry, then the account-level `commands.unmentioned` (default
  * `"off"`). Mirrors {@link resolveCliqThinkingUnmentioned}.
@@ -1989,30 +2018,63 @@ export async function dispatchCliqInbound(params: {
   // edit-into-reply. `null` when no animation is running.
   let thinkingAnimation: ThinkingAnimation | null = null;
   // Issue #311: trusted-human re-admission for unmentioned always-on turns.
-  // The SDK allow-from store (CLI pairing approvals) is only read when the
-  // option is on and the turn is actually unmentioned, so ordinary traffic
-  // pays nothing.
-  let unmentionedPlaceholderAdmitted = false;
-  if (
+  // Issue #382: lazy live progress drafts (no eager placeholder) for trusted
+  // human senders on v3 channel posts when `streaming.mode === "progress"`.
+  // The SDK allow-from store (CLI pairing approvals) is read at most once and
+  // only when the sender is not already admitted by config or pairing (and
+  // never for bot identities), so ordinary traffic pays nothing.
+  const isUnmentionedGroupTurn = isCliqUnmentionedGroupTurn(parsed, account);
+  const needsUnmentionedPlaceholderAllowFrom =
     parsed.isGroup &&
-    resolveCliqThinkingUnmentioned(parsed, account) === "allowlist" &&
-    isCliqUnmentionedGroupTurn(parsed, account)
+    isUnmentionedGroupTurn &&
+    resolveCliqThinkingUnmentioned(parsed, account) === "allowlist";
+  const needsUnmentionedProgressAllowFrom =
+    parsed.isGroup &&
+    isUnmentionedGroupTurn &&
+    account.streaming.mode === "progress" &&
+    account.thinking?.mode !== "card" &&
+    Boolean(account.refreshToken) &&
+    resolveCliqApiVersion(account.apiVersion, "channelPost") === "v3";
+  let unmentionedPlaceholderAdmitted = false;
+  let unmentionedProgressAdmitted = false;
+  if (
+    needsUnmentionedPlaceholderAllowFrom ||
+    needsUnmentionedProgressAllowFrom
   ) {
     let sdkAllowFrom: string[] = [];
-    try {
-      sdkAllowFrom =
-        (await runtime.channel.pairing?.readAllowFromStore?.({
-          channel: "cliq",
-          accountId: account.accountId ?? "",
-        })) ?? [];
-    } catch (err) {
-      onError?.(err, { kind: "thinking-unmentioned-allowfrom" });
+    const alreadyAdmittedOrBot =
+      isCliqSelfMessage(parsed, account).self ||
+      isCliqSenderAllowed(parsed.senderId, account.allowFrom) ||
+      isCliqSenderApproved(parsed.senderId, account);
+    if (!alreadyAdmittedOrBot) {
+      try {
+        sdkAllowFrom =
+          (await runtime.channel.pairing?.readAllowFromStore?.({
+            channel: "cliq",
+            accountId: account.accountId ?? "",
+          })) ?? [];
+      } catch (err) {
+        onError?.(err, {
+          kind: needsUnmentionedPlaceholderAllowFrom
+            ? "thinking-unmentioned-allowfrom"
+            : "progress-unmentioned-allowfrom",
+        });
+      }
     }
-    unmentionedPlaceholderAdmitted = cliqUnmentionedPlaceholderAdmitted(
-      parsed,
-      account,
-      { sdkAllowFrom },
-    );
+    if (needsUnmentionedPlaceholderAllowFrom) {
+      unmentionedPlaceholderAdmitted = cliqUnmentionedPlaceholderAdmitted(
+        parsed,
+        account,
+        { sdkAllowFrom },
+      );
+    }
+    if (needsUnmentionedProgressAllowFrom) {
+      unmentionedProgressAdmitted = cliqUnmentionedProgressAdmitted(
+        parsed,
+        account,
+        { sdkAllowFrom },
+      );
+    }
   }
   const contentTurn = beginCliqContentTurn(parsed, account);
   const isLikelyRedelivery = contentTurn?.hadInFlightTurn ?? false;
@@ -2200,8 +2262,13 @@ export async function dispatchCliqInbound(params: {
         // Issue #283: without the placeholder gate an unmentioned always-on
         // group turn in progress mode would create its own draft message —
         // the same visible artifact the placeholder gate just removed.
-        ((!isCliqUnmentionedGroupTurn(parsed, account) ||
-          unmentionedPlaceholderAdmitted) &&
+        // Issue #382: for trusted human senders on v3 channel posts, activate
+        // the progress compositor lazily without posting an eager placeholder;
+        // immediate NO_REPLY turns post nothing, while a real turn's progress
+        // draft is created on demand and edited in place into the final reply.
+        ((!isUnmentionedGroupTurn ||
+          unmentionedPlaceholderAdmitted ||
+          unmentionedProgressAdmitted) &&
           Boolean(
             account.refreshToken &&
             // Editable drafts need a message id: v3 DM/channel posts send
@@ -2304,6 +2371,10 @@ export async function dispatchCliqInbound(params: {
     const answeredOutsideDeliver = observedOutboundSends > 0;
     if (turnResult?.skippedBenignly) {
       if (progressDraftActive) {
+        if (isUnmentionedGroupTurn) {
+          await deleteLiveEditProgressDraft(deliver);
+          return;
+        }
         await clearLiveEditProgressDraft(deliver);
         return;
       }

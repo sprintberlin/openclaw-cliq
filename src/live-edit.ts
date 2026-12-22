@@ -397,6 +397,8 @@ export function createLiveEditDeliver(
       () => placeholderConsumed;
     (fn as unknown as { __clearProgress: () => Promise<void> }).__clearProgress =
       clearProgressDraft;
+    (fn as unknown as { __deleteProgress: () => Promise<void> }).__deleteProgress =
+      deleteProgressDraft;
     (fn as unknown as { __progressActive: () => boolean }).__progressActive =
       () => progressDraftActive || progressDraftStale;
     return fn;
@@ -472,6 +474,31 @@ export function createLiveEditDeliver(
       return;
     }
     await safeDeleteDraft();
+    sealDraft();
+  };
+
+  /**
+   * Retire an active progress draft when a turn ends in benign silence
+   * (e.g. an unmentioned always-on `NO_REPLY` after work already started,
+   * issue #382). Attempts delete first (via `deletePlaceholderCleanup`, so
+   * #352's per-chat refusal cache is honored) to leave zero stray messages;
+   * falls back to editing to {@link CLIQ_CARD_PLACEHOLDER_FINAL} when delete
+   * is unsupported or refused.
+   */
+  const deleteProgressDraft = async (): Promise<void> => {
+    if (!progressDraftActive && !progressDraftStale) return;
+    if (signal?.aborted) return;
+    placeholderConsumed = true;
+    const deleted = await safeDeleteDraft();
+    if (deleted) {
+      sealDraft();
+      return;
+    }
+    const outcome = await editDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
+      final: true,
+      allowShrink: true,
+    });
+    if (!outcome.ok && outcome.reason === "aborted") return;
     sealDraft();
   };
 
@@ -1355,4 +1382,10 @@ export async function clearLiveEditProgressDraft(
   deliver: ReturnType<typeof createLiveEditDeliver>,
 ): Promise<void> {
   await (deliver as unknown as { __clearProgress?: () => Promise<void> }).__clearProgress?.();
+}
+
+export async function deleteLiveEditProgressDraft(
+  deliver: ReturnType<typeof createLiveEditDeliver>,
+): Promise<void> {
+  await (deliver as unknown as { __deleteProgress?: () => Promise<void> }).__deleteProgress?.();
 }

@@ -39,6 +39,7 @@ import {
   isCliqExplicitBotMention,
   resolveCliqThinkingUnmentioned,
   cliqUnmentionedPlaceholderAdmitted,
+  cliqUnmentionedProgressAdmitted,
   resolveCliqCommandUnmentioned,
   cliqUnmentionedCommandAuthorized,
   CLIQ_UNMENTIONED_GROUP_PROMPT,
@@ -7571,6 +7572,57 @@ describe("unmentioned always-on group turns (issue #283)", () => {
     });
   });
 
+  describe("cliqUnmentionedProgressAdmitted (#382)", () => {
+    it("admits trusted human senders by default without requiring thinking.unmentioned: allowlist", () => {
+      const parsed = parseCliqWebhookPayload(unmentionedPayload())!;
+      expect(
+        cliqUnmentionedProgressAdmitted(parsed, account({ allowFrom: ["u123"] })),
+      ).toBe(true);
+      expect(
+        cliqUnmentionedProgressAdmitted(parsed, account({ allowFrom: ["*"] })),
+      ).toBe(true);
+      expect(
+        cliqUnmentionedProgressAdmitted(parsed, account(), { sdkAllowFrom: ["u123"] }),
+      ).toBe(true);
+      expect(
+        cliqUnmentionedProgressAdmitted(parsed, account({ allowFrom: [] })),
+      ).toBe(false);
+    });
+
+    it("never admits bot identities or directed turns", () => {
+      expect(
+        cliqUnmentionedProgressAdmitted(
+          parseCliqWebhookPayload(unmentionedPayload({ user: { id: "b-paula", name: "Paula" } }))!,
+          account({ allowFrom: ["*"], selfSenderIds: ["b-paula"] }),
+        ),
+      ).toBe(false);
+      expect(
+        cliqUnmentionedProgressAdmitted(
+          parseCliqWebhookPayload(unmentionedPayload({ user: { id: "b-self", name: "Bot" } }))!,
+          account({ allowFrom: ["*"], ownSenderIds: ["b-self"] }),
+        ),
+      ).toBe(false);
+      expect(
+        cliqUnmentionedProgressAdmitted(
+          parseCliqWebhookPayload(unmentionedPayload({ user: { id: "bot", name: "Bot" } }))!,
+          account({ allowFrom: ["*"] }),
+        ),
+      ).toBe(false);
+      expect(
+        cliqUnmentionedProgressAdmitted(
+          parseCliqWebhookPayload(dmPayload())!,
+          account({ allowFrom: ["*"] }),
+        ),
+      ).toBe(false);
+      expect(
+        cliqUnmentionedProgressAdmitted(
+          parseCliqWebhookPayload(groupPayload())!,
+          account({ allowFrom: ["*"] }),
+        ),
+      ).toBe(false);
+    });
+  });
+
   describe("resolveCliqCommandUnmentioned / cliqUnmentionedCommandAuthorized (#316)", () => {
     function slashPayload(overrides: Partial<CliqWebhookPayload> = {}): CliqWebhookPayload {
       return unmentionedPayload({ data: { message: "/new" }, ...overrides });
@@ -8075,6 +8127,305 @@ describe("unmentioned always-on group turns (issue #283)", () => {
     // Silence never swallows a real failure: the error propagates to the
     // route handler (which reports it) and nothing was posted.
     expect(client.calls).toHaveLength(0);
+  });
+
+  describe("lazy live progress drafts on unmentioned always-on turns (issue #382)", () => {
+    const progressAlwaysOnAccount = (overrides: Partial<ResolvedCliqAccount> = {}) =>
+      account({
+        thinking: { mode: "placeholder", text: "💭 …", animate: "off" },
+        allowFrom: ["u123"],
+        refreshToken: "rt",
+        blockStreaming: true,
+        streaming: { mode: "progress", progress: {} },
+        streamingMinEditIntervalMs: 0,
+        groups: { gregorfinnitest: { requireMention: false } },
+        ...overrides,
+      });
+
+    it("posts nothing for an immediate silent NO_REPLY turn from a trusted human", async () => {
+      const client = makeTurnClient();
+      const runtime = makeTurnRuntime(async () => ({
+        admission: { kind: "dispatch" },
+        dispatched: true,
+        dispatchResult: {
+          deliberateSilentTerminalReply: true,
+          queuedFinal: false,
+          counts: { tool: 0, block: 0, final: 0 },
+        },
+      }));
+
+      await dispatchCliqInbound({
+        runtime,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount(),
+        parsed: parseCliqWebhookPayload(unmentionedPayload())!,
+        client,
+      });
+
+      expect(client.calls).toHaveLength(0);
+      expect(visibleEntries(client)).toEqual([]);
+    });
+
+    it("creates the progress draft on first work update without a placeholder and edits it in place into the final reply", async () => {
+      const client = makeTurnClient();
+      const runtime = makeTurnRuntime(async (turn) => {
+        await turn.replyOptions?.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Checking repository state",
+          steps: [{ step: "Read status", status: "in_progress" }],
+        });
+        await turn.replyOptions?.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Checking repository state",
+          steps: [
+            { step: "Read status", status: "completed" },
+            { step: "Draft answer", status: "in_progress" },
+          ],
+        });
+        await turn.delivery.deliver({ text: "Here is the team answer." }, { kind: "final", final: true });
+      });
+
+      await dispatchCliqInbound({
+        runtime,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount(),
+        parsed: parseCliqWebhookPayload(unmentionedPayload())!,
+        client,
+      });
+
+      const sends = client.calls.filter((c) => c.op === "send");
+      const edits = client.calls.filter((c) => c.op === "edit");
+      const deletes = client.calls.filter((c) => c.op === "delete");
+      expect(sends).toHaveLength(1);
+      expect(sends[0]?.text).not.toBe("💭 …");
+      expect(sends[0]?.text).toContain("Checking repository state");
+      expect(edits.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(edits.map((e) => e.messageId))).toEqual(new Set([sends[0]!.messageId]));
+      expect(edits.at(-1)?.text).toBe("Here is the team answer.");
+      expect(deletes).toHaveLength(0);
+      expect(visibleEntries(client)).toEqual([
+        { id: sends[0]!.messageId, text: "Here is the team answer." },
+      ]);
+    });
+
+    it("waits for Core's 1.5s start gate on tool work: fast NO_REPLY posts nothing, longer work edits into final", async () => {
+      vi.useFakeTimers();
+      try {
+        // Fast tool check followed by immediate NO_REPLY: zero posts.
+        const silentClient = makeTurnClient();
+        const silentRuntime = makeTurnRuntime(async (turn) => {
+          await turn.replyOptions?.onToolStart?.({ name: "read", args: { path: "notes.md" } });
+          await vi.advanceTimersByTimeAsync(1_000);
+          return {
+            admission: { kind: "dispatch" },
+            dispatched: true,
+            dispatchResult: {
+              deliberateSilentTerminalReply: true,
+              queuedFinal: false,
+              counts: { tool: 1, block: 0, final: 0 },
+            },
+          };
+        });
+        await dispatchCliqInbound({
+          runtime: silentRuntime,
+          cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+          account: progressAlwaysOnAccount(),
+          parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-fast-tool-silent" }))!,
+          client: silentClient,
+        });
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(silentClient.calls).toHaveLength(0);
+
+        // Tool work crossing Core's 1.5s start gate then answering: one draft edited into final.
+        const answerClient = makeTurnClient();
+        const answerRuntime = makeTurnRuntime(async (turn) => {
+          await turn.replyOptions?.onToolStart?.({ name: "read", args: { path: "notes.md" } });
+          await vi.advanceTimersByTimeAsync(1_600);
+          await turn.delivery.deliver({ text: "Found it in notes.md" }, { kind: "final", final: true });
+        });
+        await dispatchCliqInbound({
+          runtime: answerRuntime,
+          cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+          account: progressAlwaysOnAccount(),
+          parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-slow-tool-answer" }))!,
+          client: answerClient,
+        });
+        const sends = answerClient.calls.filter((c) => c.op === "send");
+        const edits = answerClient.calls.filter((c) => c.op === "edit");
+        expect(sends).toHaveLength(1);
+        expect(sends[0]?.text).not.toBe("💭 …");
+        expect(edits.map((e) => e.messageId)).toEqual([sends[0]!.messageId]);
+        expect(edits.at(-1)?.text).toBe("Found it in notes.md");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("deletes a posted progress draft on NO_REPLY (and falls back to space when delete fails) with no failure notice", async () => {
+      const deletableClient = makeTurnClient();
+      const silentAfterPlan = makeTurnRuntime(async (turn) => {
+        await turn.replyOptions?.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Checking if relevant",
+          steps: [{ step: "Read message", status: "in_progress" }],
+        });
+        return {
+          admission: { kind: "dispatch" },
+          dispatched: true,
+          dispatchResult: {
+            deliberateSilentTerminalReply: true,
+            queuedFinal: false,
+            counts: { tool: 1, block: 0, final: 0 },
+          },
+        };
+      });
+
+      await dispatchCliqInbound({
+        runtime: silentAfterPlan,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount(),
+        parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-plan-noreply-del" }))!,
+        client: deletableClient,
+      });
+
+      expect(deletableClient.calls.filter((c) => c.op === "send")).toHaveLength(1);
+      expect(deletableClient.calls.filter((c) => c.op === "delete")).toHaveLength(1);
+      expect(
+        deletableClient.calls.some((c) => c.text?.includes("Couldn't process")),
+      ).toBe(false);
+      expect(visibleEntries(deletableClient)).toEqual([]);
+
+      const noDeleteClient = makeTurnClient();
+      noDeleteClient.deleteMessage = async () => false;
+      await dispatchCliqInbound({
+        runtime: silentAfterPlan,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount(),
+        parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-plan-noreply-edit" }))!,
+        client: noDeleteClient,
+      });
+
+      expect(noDeleteClient.calls.filter((c) => c.op === "send")).toHaveLength(1);
+      expect(noDeleteClient.calls.filter((c) => c.op === "edit").at(-1)?.text).toBe(" ");
+      expect(
+        noDeleteClient.calls.some((c) => c.text?.includes("Couldn't process")),
+      ).toBe(false);
+    });
+
+    it("admits a CLI pairing-store human sender and skips the store read for bot senders", async () => {
+      const pairedClient = makeTurnClient();
+      const readAllowFromStore = vi.fn(async () => ["u123"]);
+      const baseRuntime = makeTurnRuntime(async (turn) => {
+        await turn.replyOptions?.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Looking into it",
+          steps: [{ step: "Search", status: "in_progress" }],
+        });
+        await turn.delivery.deliver({ text: "Done." }, { kind: "final", final: true });
+      });
+      baseRuntime.channel.pairing = {
+        ...baseRuntime.channel.pairing,
+        readAllowFromStore,
+      };
+
+      await dispatchCliqInbound({
+        runtime: baseRuntime,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount({ allowFrom: [] }),
+        parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-paired-progress" }))!,
+        client: pairedClient,
+      });
+
+      expect(readAllowFromStore).toHaveBeenCalledTimes(1);
+      expect(pairedClient.calls.filter((c) => c.op === "send")).toHaveLength(1);
+      expect(pairedClient.calls.filter((c) => c.op === "edit").at(-1)?.text).toBe("Done.");
+
+      const botClient = makeTurnClient();
+      const botReadStore = vi.fn(async () => ["b-paula"]);
+      const botRuntime = makeTurnRuntime(async (turn) => {
+        await turn.replyOptions?.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Must stay silent",
+          steps: [{ step: "Nope", status: "in_progress" }],
+        });
+        return {
+          admission: { kind: "dispatch" },
+          dispatched: true,
+          dispatchResult: { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 } },
+        };
+      });
+      botRuntime.channel.pairing = {
+        ...botRuntime.channel.pairing,
+        readAllowFromStore: botReadStore,
+      };
+
+      await dispatchCliqInbound({
+        runtime: botRuntime,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount({ allowFrom: ["*"], selfSenderIds: ["b-paula"] }),
+        parsed: parseCliqWebhookPayload(
+          unmentionedPayload({ eventId: "ev-bot-progress", user: { id: "b-paula", name: "Paula" } }),
+        )!,
+        client: botClient,
+      });
+
+      expect(botReadStore).not.toHaveBeenCalled();
+      expect(botClient.calls).toHaveLength(0);
+    });
+
+    it("keeps untrusted human senders and explicit v2 channelPost without a progress draft", async () => {
+      const untrustedClient = makeTurnClient();
+      const planThenAnswer = makeTurnRuntime(async (turn) => {
+        await turn.replyOptions?.onPlanUpdate?.({
+          phase: "update",
+          explanation: "Should not post",
+          steps: [{ step: "Read", status: "in_progress" }],
+        });
+        await turn.delivery.deliver({ text: "Final only" }, { kind: "final", final: true });
+      });
+
+      await dispatchCliqInbound({
+        runtime: planThenAnswer,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount({ allowFrom: [] }),
+        parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-untrusted-progress" }))!,
+        client: untrustedClient,
+      });
+      expect(untrustedClient.calls).toEqual([
+        { op: "send", messageId: "m1", text: "Final only" },
+      ]);
+
+      const v2Client = makeTurnClient();
+      await dispatchCliqInbound({
+        runtime: planThenAnswer,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount({ apiVersion: { channelPost: "v2" } }),
+        parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-v2-progress" }))!,
+        client: v2Client,
+      });
+      expect(v2Client.calls).toEqual([
+        { op: "send", messageId: "m1", text: "Final only" },
+      ]);
+    });
+
+    it("sends a direct unmentioned answer without progress events as one single message", async () => {
+      const client = makeTurnClient();
+      const runtime = makeTurnRuntime(async (turn) => {
+        await turn.delivery.deliver({ text: "Direct answer" }, { kind: "final", final: true });
+      });
+
+      await dispatchCliqInbound({
+        runtime,
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: progressAlwaysOnAccount(),
+        parsed: parseCliqWebhookPayload(unmentionedPayload({ eventId: "ev-direct-unmentioned" }))!,
+        client,
+      });
+
+      expect(client.calls).toEqual([
+        { op: "send", messageId: "m1", text: "Direct answer" },
+      ]);
+    });
   });
 });
 
