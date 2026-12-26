@@ -183,6 +183,7 @@ describe("history read failure lines (issue #339)", () => {
       "inbound-forward-fetch",
       "inbound-media-fileid-fetch",
       "inbound-catchup-history-fetch",
+      "ack-reaction-history-id",
     ]) {
       expect(isCliqHistoryReadErrorKind(kind)).toBe(true);
     }

@@ -19,12 +19,12 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
+import {
+  CLIQ_NATIVE_MESSAGE_ID_SOURCES,
+  type CliqNativeMessageIdSource,
+} from "./inbound-diagnostics.js";
 
-export type CliqRecordedIdSource =
-  | "message_details.message.id"
-  | "message.id"
-  | "data.message.id"
-  | "none";
+export type CliqRecordedIdSource = CliqNativeMessageIdSource;
 
 export interface CliqAccountIdObservation {
   lastSeenAt: string;
@@ -38,12 +38,7 @@ interface CliqInboundIdStoreFile {
   accounts: Record<string, CliqAccountIdObservation>;
 }
 
-const VALID_SOURCES = new Set<string>([
-  "message_details.message.id",
-  "message.id",
-  "data.message.id",
-  "none",
-]);
+const VALID_SOURCES = new Set<string>(CLIQ_NATIVE_MESSAGE_ID_SOURCES);
 
 function emptyStore(): CliqInboundIdStoreFile {
   return { version: 1, accounts: {} };

@@ -89,7 +89,10 @@ import {
 } from "./src/inbound-debounce.js";
 import { warnCliqHandlerSchemaCompatibility } from "./src/handler-schema.js";
 import { recordCliqInboundIdObservation } from "./src/inbound-id-store.js";
-import { captureCliqRedactedPayload } from "./src/inbound-payload-capture.js";
+import {
+  captureCliqRedactedPayload,
+  rememberCliqCapturePathForMessage,
+} from "./src/inbound-payload-capture.js";
 
 function readConfiguredCliqWebhookUrl(config: OpenClawConfig): string | undefined {
   const channels = (config as unknown as { channels?: Record<string, unknown> }).channels;
@@ -699,6 +702,13 @@ export default defineChannelPluginEntry({
           nativeMessageIdSource: idSource,
           repaired: body.repaired,
         });
+        if (captureResult.captured && idSource === "none") {
+          rememberCliqCapturePathForMessage({
+            accountId: account.accountId,
+            messageId: parsed.messageId,
+            path: captureResult.path,
+          });
+        }
         if (captureResult.captured && captureResult.autoDisabled) {
           api.logger.warn?.(
             `[cliq] debugCapturePayloads reached maxEvents=${captureResult.maxEvents} and auto-disabled; remove channels.cliq.debugCapturePayloads from config`,

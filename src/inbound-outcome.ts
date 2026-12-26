@@ -111,6 +111,7 @@ const CLIQ_HISTORY_READ_ERROR_KINDS: ReadonlySet<string> = new Set([
   "inbound-forward-fetch",
   "inbound-media-fileid-fetch",
   "inbound-catchup-history-fetch",
+  "ack-reaction-history-id",
 ]);
 
 export interface CliqDeliveryErrorInfo {

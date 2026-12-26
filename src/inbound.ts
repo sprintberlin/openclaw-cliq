@@ -42,8 +42,17 @@ import {
   formatCliqInboundEventDiag,
   resolveCliqAckReactionDecision,
   type CliqAckReactionOutcome,
+  type CliqHistoryIdDiagnostics,
   type CliqMessageDetailsDiagnostics,
+  type CliqNativeMessageIdSource,
 } from "./inbound-diagnostics.js";
+import {
+  normalizeCliqNativeMessageId,
+  parseCliqEpochMs,
+  resolveCliqNativeMessageIdFromHistory,
+} from "./inbound-history-id.js";
+import { recordCliqInboundIdObservation } from "./inbound-id-store.js";
+import { updateCliqCaptureNativeMessageIdSource } from "./inbound-payload-capture.js";
 import { getCliqDefaultLogger } from "./logger.js";
 import { renderCliqProgressDraftText } from "./progress-render.js";
 import { startThinkingAnimation, type ThinkingAnimation } from "./thinking-animate.js";
@@ -559,14 +568,12 @@ export interface ParsedCliqInbound {
   nativeMessageIdSource?: CliqNativeMessageIdSource;
   /** Value-free presence and top-level key names of `message_details` (issue #392). */
   messageDetailsDiag?: CliqMessageDetailsDiagnostics;
+  /** Epoch-ms timestamp from `message_details.time` when present and parseable (issue #398). */
+  messageDetailsTimeMs?: number;
   handler: string;
 }
 
-export type CliqNativeMessageIdSource =
-  | "message_details.message.id"
-  | "message.id"
-  | "data.message.id"
-  | "none";
+export type { CliqNativeMessageIdSource };
 
 interface ExtractedCliqMessage {
   text: string;
@@ -768,29 +775,7 @@ function buildUserName(user: NonNullable<CliqWebhookPayload["user"]>): string {
  */
 const CLIQ_EVENT_ID_PREFIX = "evt:";
 
-/**
- * Normalize a platform-supplied native Cliq message id. Rejects empty strings
- * and synthetic/event prefixes so an `evt:` / `syn:` identity can never be
- * mistaken for a real reaction target. Decodes a URL-encoded id once (e.g.
- * `%20` → space) matching `parseCliqMessageRef`.
- */
-function normalizeNativeMessageId(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith("evt:") || trimmed.startsWith("syn:")) return "";
-  let decoded = trimmed;
-  if (trimmed.includes("%")) {
-    try {
-      decoded = decodeURIComponent(trimmed);
-    } catch {
-      decoded = trimmed;
-    }
-  }
-  const value = decoded.trim();
-  if (!value || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) return "";
-  if (value.startsWith("evt:") || value.startsWith("syn:")) return "";
-  return value;
-}
+const normalizeNativeMessageId = normalizeCliqNativeMessageId;
 
 function normalizePayloadTime(raw: unknown): string {
   if (typeof raw === "string") return raw.trim();
@@ -959,6 +944,7 @@ export function parseCliqWebhookPayload(
       : undefined;
   const messageDetailsObj = parseJsonObjectIfString(payload.message_details);
   const messageDetailsDiag = extractCliqMessageDetailsDiagnostics(payload.message_details);
+  const messageDetailsTimeMs = parseCliqEpochMs(messageDetailsObj?.time);
 
   // Participation Handler payload unwrapping (issue #279):
   // When Zoho calls the participation_handler, it delivers `operation`
@@ -1221,6 +1207,7 @@ export function parseCliqWebhookPayload(
     nativeMessageId: nativeIdInfo.id || undefined,
     nativeMessageIdSource: nativeIdInfo.source,
     messageDetailsDiag,
+    messageDetailsTimeMs,
     handler,
   };
 }
@@ -2301,11 +2288,10 @@ export async function dispatchCliqInbound(params: {
   ).messages?.ackReactionScope;
   let ackReactionSent = false;
   let ackOutcome: CliqAckReactionOutcome;
-  const ackDecision = resolveCliqAckReactionDecision({
+  const ackDecisionInput = {
     emoji: ackReactionEmoji,
     isAbort,
     isLikelyRedelivery,
-    hasNativeMessageId: Boolean(parsed.nativeMessageId),
     hasChatId: Boolean(parsed.chatId.trim()),
     hasRefreshToken: Boolean(account.refreshToken),
     canAddReaction: typeof client.addMessageReaction === "function",
@@ -2319,12 +2305,57 @@ export async function dispatchCliqInbound(params: {
       isReplyToBot: parsed.isGroup ? isReplyToBot(parsed, account) : false,
       unmentionedPlaceholderAdmitted,
     }),
+  };
+  let resolvedNativeMessageId = parsed.nativeMessageId;
+  let resolvedNativeMessageIdSource: CliqNativeMessageIdSource =
+    parsed.nativeMessageIdSource ?? "none";
+  let historyIdDiag: CliqHistoryIdDiagnostics | undefined;
+  // Issue #398: when the payload carries no native id, look up chat history
+  // once per inbound event — ONLY when an ack reaction would otherwise be
+  // attempted (and never on catch-up re-entry).
+  if (
+    !resolvedNativeMessageId &&
+    parsed.handler !== "catchup" &&
+    resolveCliqAckReactionDecision({
+      ...ackDecisionInput,
+      hasNativeMessageId: true,
+    }).attempt
+  ) {
+    const historyResolution = await resolveCliqNativeMessageIdFromHistory({
+      client,
+      chatId: parsed.chatId.trim(),
+      senderId: parsed.senderId,
+      text: parsed.text,
+      messageDetailsTimeMs: parsed.messageDetailsTimeMs,
+      onError,
+    });
+    historyIdDiag = {
+      candidatesConsidered: historyResolution.candidatesConsidered,
+      rejectReason: historyResolution.rejectReason,
+    };
+    if (historyResolution.source === "chat.history.id" && historyResolution.messageId) {
+      resolvedNativeMessageId = historyResolution.messageId;
+      resolvedNativeMessageIdSource = "chat.history.id";
+      recordCliqInboundIdObservation({
+        accountId: account.accountId,
+        source: "chat.history.id",
+      });
+      updateCliqCaptureNativeMessageIdSource({
+        accountId: account.accountId,
+        messageId: parsed.messageId,
+        source: "chat.history.id",
+      });
+    }
+  }
+  const ackDecision = resolveCliqAckReactionDecision({
+    ...ackDecisionInput,
+    hasNativeMessageId: Boolean(resolvedNativeMessageId),
   });
   if (ackDecision.attempt) {
     try {
       const ok = await client.addMessageReaction!({
         chatId: parsed.chatId.trim(),
-        messageId: parsed.nativeMessageId!,
+        messageId: resolvedNativeMessageId!,
         emoji: ackReactionEmoji,
       });
       ackReactionSent = ok === true;
@@ -2343,9 +2374,10 @@ export async function dispatchCliqInbound(params: {
       handlerSchema: parsed.handlerSchema,
       handlerSchemaVersion: parsed.handlerSchemaVersion,
       chatType: peerKind,
-      nativeMessageIdSource: parsed.nativeMessageIdSource,
-      hasNativeId: Boolean(parsed.nativeMessageId),
+      nativeMessageIdSource: resolvedNativeMessageIdSource,
+      hasNativeId: Boolean(resolvedNativeMessageId),
       messageDetails: parsed.messageDetailsDiag,
+      historyId: historyIdDiag,
       ack: ackOutcome,
     }),
   );

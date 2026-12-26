@@ -6,6 +6,47 @@
  * chat ids, message ids, display names, emails, or secrets.
  */
 
+export const CLIQ_NATIVE_MESSAGE_ID_SOURCES = [
+  "message_details.message.id",
+  "message.id",
+  "data.message.id",
+  "chat.history.id",
+  "none",
+] as const;
+
+export type CliqNativeMessageIdSource =
+  (typeof CLIQ_NATIVE_MESSAGE_ID_SOURCES)[number];
+
+const NATIVE_MESSAGE_ID_SOURCE_SET: ReadonlySet<string> = new Set(
+  CLIQ_NATIVE_MESSAGE_ID_SOURCES,
+);
+
+export const CLIQ_HISTORY_ID_REJECT_REASONS = [
+  "no_chat_id",
+  "no_sender_id",
+  "no_text",
+  "no_timestamp",
+  "fetch_error",
+  "no_candidates",
+  "no_sender_match",
+  "no_text_match",
+  "no_time_match",
+  "ambiguous",
+  "invalid_id",
+] as const;
+
+export type CliqHistoryIdRejectReason =
+  (typeof CLIQ_HISTORY_ID_REJECT_REASONS)[number];
+
+const HISTORY_ID_REJECT_REASON_SET: ReadonlySet<string> = new Set(
+  CLIQ_HISTORY_ID_REJECT_REASONS,
+);
+
+export interface CliqHistoryIdDiagnostics {
+  candidatesConsidered: number;
+  rejectReason?: CliqHistoryIdRejectReason;
+}
+
 const MAX_DIAG_KEYS = 32;
 const SAFE_DIAG_KEY = /^[A-Za-z0-9_.-]{1,64}$/;
 const SAFE_HANDLER_NAME = /^[a-z0-9_-]{1,32}$/i;
@@ -130,15 +171,17 @@ function safeSchema(version: string | undefined, compat: string | undefined): st
 }
 
 function safeIdSource(raw: string | undefined): string {
-  if (
-    raw === "message_details.message.id" ||
-    raw === "message.id" ||
-    raw === "data.message.id" ||
-    raw === "none"
-  ) {
+  if (raw && NATIVE_MESSAGE_ID_SOURCE_SET.has(raw)) {
     return raw;
   }
   return "none";
+}
+
+function safeHistoryRejectReason(raw: string | undefined): string | undefined {
+  if (raw && HISTORY_ID_REJECT_REASON_SET.has(raw)) {
+    return raw;
+  }
+  return undefined;
 }
 
 function formatKeyList(keys: readonly string[] | undefined): string {
@@ -159,6 +202,7 @@ export function formatCliqInboundEventDiag(params: {
   nativeMessageIdSource?: string;
   hasNativeId: boolean;
   messageDetails?: CliqMessageDetailsDiagnostics;
+  historyId?: CliqHistoryIdDiagnostics;
   ack: CliqAckReactionOutcome;
 }): string {
   const details = params.messageDetails ?? {
@@ -175,8 +219,20 @@ export function formatCliqInboundEventDiag(params: {
     `messageDetailsPresent=${details.present}`,
     `messageDetailsKeys=${formatKeyList(details.keys)}`,
     `messageDetailsMessageKeys=${formatKeyList(details.messageKeys)}`,
-    `ack=${params.ack.status}`,
   ];
+  if (params.historyId) {
+    const count =
+      Number.isFinite(params.historyId.candidatesConsidered) &&
+      params.historyId.candidatesConsidered >= 0
+        ? Math.floor(params.historyId.candidatesConsidered)
+        : 0;
+    parts.push(`historyCandidates=${count}`);
+    const reject = safeHistoryRejectReason(params.historyId.rejectReason);
+    if (reject) {
+      parts.push(`historyReject=${reject}`);
+    }
+  }
+  parts.push(`ack=${params.ack.status}`);
   if (params.ack.status === "skipped") {
     parts.push(`ackSkip=${params.ack.reason}`);
   }

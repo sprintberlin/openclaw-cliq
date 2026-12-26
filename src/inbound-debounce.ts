@@ -177,6 +177,7 @@ export function mergeCliqInboundBatch(
     attachments: combinedAttachments,
     mentionIds,
     timestamp: first.timestamp ?? withTimestamp?.timestamp,
+    messageDetailsTimeMs: undefined,
     nativeMessageId: first.nativeMessageId ?? withNativeId?.nativeMessageId,
     nativeMessageIdSource:
       first.nativeMessageIdSource ?? withNativeId?.nativeMessageIdSource,
