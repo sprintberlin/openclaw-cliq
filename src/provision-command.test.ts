@@ -23,6 +23,9 @@ const ENV_NAMES = ["CLIQ_CLIENT_ID", "CLIQ_CLIENT_SECRET", "CLIQ_WEBHOOK_SECRET"
 
 function withEnv(values: Partial<Record<(typeof ENV_NAMES)[number], string>>, fn: () => Promise<void>) {
   const original = Object.fromEntries(ENV_NAMES.map((name) => [name, process.env[name]]));
+  for (const name of ENV_NAMES) {
+    delete process.env[name];
+  }
   Object.assign(process.env, values);
   return fn().finally(() => {
     for (const name of ENV_NAMES) {
@@ -50,17 +53,19 @@ describe("cliq provision command (issue #246)", () => {
   });
 
   it("aggregates all missing required inputs at once", async () => {
-    const { deps, errors } = runDeps();
-    const code = await runCliqProvisionCommand(
-      { cfg: { channels: { cliq: {} } } as never, provisionHandlers: true },
-      deps,
-    );
-    expect(code).toBe(2);
-    expect(errors.join("\n")).toContain("clientId");
-    expect(errors.join("\n")).toContain("clientSecret");
-    expect(errors.join("\n")).toContain("botId");
-    expect(errors.join("\n")).toContain("webhookSecret");
-    expect(errors.join("\n")).toContain("publicWebhookUrl");
+    await withEnv({}, async () => {
+      const { deps, errors } = runDeps();
+      const code = await runCliqProvisionCommand(
+        { cfg: { channels: { cliq: {} } } as never, provisionHandlers: true },
+        deps,
+      );
+      expect(code).toBe(2);
+      expect(errors.join("\n")).toContain("clientId");
+      expect(errors.join("\n")).toContain("clientSecret");
+      expect(errors.join("\n")).toContain("botId");
+      expect(errors.join("\n")).toContain("webhookSecret");
+      expect(errors.join("\n")).toContain("publicWebhookUrl");
+    });
   });
 
   it("only persists config after explicit --yes and finishes with supplied preflight", async () => {
