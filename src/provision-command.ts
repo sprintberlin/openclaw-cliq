@@ -9,7 +9,8 @@ import {
 import { findCliqDataCenterById, getDefaultCliqDataCenter } from "./region.js";
 import { validateWebhookUrl } from "./webhook-preflight.js";
 import { provisionCliqBotAndHandlers, type CliqProvisioningRunResult } from "./setup-provisioning.js";
-import { resolveCliqConfig, type CliqClient } from "./client.js";
+import { resolveCliqConfig, isCliqOAuthRateLimitError, type CliqClient } from "./client.js";
+import { SETUP_PROVISION_SCOPE_STRING } from "./capabilities.js";
 import { resolveCliqClient } from "./runtime-api.js";
 
 export interface CliqProvisionCommandOptions {
@@ -136,6 +137,18 @@ export async function runCliqProvisionCommand(
   let provisioning: CliqProvisioningRunResult | undefined;
   if (options.provisionHandlers) {
     const client = deps.resolveClient(account);
+    if (typeof client.prefetchAccessToken === "function") {
+      try {
+        await client.prefetchAccessToken(SETUP_PROVISION_SCOPE_STRING.split(","));
+      } catch (err) {
+        if (isCliqOAuthRateLimitError(err)) {
+          deps.writeError(err.message);
+          return 1;
+        }
+        // Partial consent (e.g. invalid_scope) falls through so provisioning
+        // can pinpoint the exact missing scope.
+      }
+    }
     provisioning = await deps.provision({
       account,
       publicWebhookUrl,

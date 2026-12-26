@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
 import { CLIQ_CAPABILITIES, probeCliqCapability, type CliqCapability, type CliqCapabilityProbeResult } from "./capabilities.js";
 import {
+  isCliqOAuthRateLimitError,
+  isZohoOAuthRateLimitResponse,
   normalizeCliqRouteTarget,
   readEffectiveCliqSection,
   resolveCliqConfig,
@@ -110,6 +112,7 @@ export interface CliqDoctorBotInspectionResult {
 
 export interface CliqDoctorClient {
   getAccessToken(scope?: string): Promise<string>;
+  prefetchAccessToken?(scopes: readonly string[]): Promise<string>;
   getRefreshedAccessToken(): Promise<string>;
   /** Scopes Zoho reported when minting the token (diagnostic, not a probe). */
   getGrantedScopes?(
@@ -164,8 +167,73 @@ export interface CliqDoctorDeps {
    * back to the pre-queue blocking behaviour.
    */
   hasDurableSurface?: () => boolean | undefined;
+  sleep?: (ms: number) => Promise<void>;
   randomUUID: () => string;
   now: () => Date;
+}
+
+const DOCTOR_OAUTH_STAGGER_MS = 250;
+
+const DOCTOR_CLIENT_CREDENTIALS_SCOPES: readonly string[] = [
+  ...new Set([
+    "ZohoCliq.Webhooks.CREATE",
+    ...CLIQ_CAPABILITIES
+      .filter((capability) => capability.grantType === "client_credentials" && capability.probePath)
+      .map((capability) => capability.scope),
+  ]),
+];
+
+const OAUTH_RATE_LIMIT_REMEDIATION =
+  "Zoho rate-limited OAuth token requests. Wait before rerunning `openclaw cliq doctor` instead of retrying immediately; already-cached gateway tokens remain unaffected.";
+
+interface DoctorOAuthState {
+  rateLimited?: unknown;
+  prefetched: boolean;
+  fallbackStagger: boolean;
+  attemptedScopes: Set<string>;
+  sleep: (ms: number) => Promise<void>;
+}
+
+function isOAuthRateLimitError(err: unknown): boolean {
+  if (isCliqOAuthRateLimitError(err)) return true;
+  const message = err instanceof Error ? err.message : String(err);
+  if (/\brate_limited\b/i.test(message)) return true;
+  const statusMatch = message.match(/\((\d{3})\)/);
+  const status = statusMatch ? Number(statusMatch[1]) : 0;
+  return isZohoOAuthRateLimitResponse(status, message);
+}
+
+function isInvalidScopeError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /\binvalid_scope\b/i.test(message);
+}
+
+function formatOAuthRateLimitMessage(err: unknown): string {
+  if (isCliqOAuthRateLimitError(err)) {
+    const retryHint =
+      err.retryAfterMs !== undefined && err.retryAfterMs > 0
+        ? ` (retry after ${Math.ceil(err.retryAfterMs / 1000)}s)`
+        : "";
+    return `Zoho rate-limited OAuth token requests (HTTP ${err.status}, rate_limited)${retryHint}; stopped requesting further scopes so the limit is not prolonged`;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  const status = raw.match(/\((\d{3})\)/)?.[1];
+  const prefix = status ? `HTTP ${status}, ` : "";
+  return `Zoho rate-limited OAuth token requests (${prefix}rate_limited); stopped requesting further scopes so the limit is not prolonged`;
+}
+
+async function staggerDoctorOAuthCall(
+  oauthState: DoctorOAuthState,
+  scopeKey: string,
+): Promise<void> {
+  if (oauthState.attemptedScopes.has(scopeKey)) return;
+  const needsDelay =
+    oauthState.fallbackStagger ||
+    (oauthState.prefetched && scopeKey === "__refresh_token__");
+  if (needsDelay && DOCTOR_OAUTH_STAGGER_MS > 0) {
+    await oauthState.sleep(DOCTOR_OAUTH_STAGGER_MS);
+  }
+  oauthState.attemptedScopes.add(scopeKey);
 }
 
 const STAGE_LABELS: Record<CliqDoctorStageId, string> = {
@@ -190,6 +258,7 @@ const defaultDeps: CliqDoctorDeps = {
     runCliqWebhookPreflight({ url, secret, readHandlers }),
   persistHandlerUrlAdoption: persistCliqHandlerUrlAdoption,
   hasDurableSurface: probeCliqDurableSurface,
+  sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
   randomUUID,
   now: () => new Date(),
 };
@@ -287,7 +356,7 @@ export function redactCliqDoctorText(text: string, values: readonly string[] = [
 function safeError(err: unknown, values: readonly string[]): string {
   const message = redactCliqDoctorText(err instanceof Error ? err.message : String(err), values);
   const status = message.match(/\((\d{3})\)/)?.[1];
-  const code = message.match(/\b(invalid_client|invalid_code|invalid_grant|invalid_scope|oauthtoken_scope_invalid|GatewayDrainingError|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b/i)?.[1];
+  const code = message.match(/\b(invalid_client|invalid_code|invalid_grant|invalid_scope|oauthtoken_scope_invalid|rate_limited|GatewayDrainingError|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b/i)?.[1];
   if (status && code) return `request failed with HTTP ${status} (${code})`;
   if (status) return `request failed with HTTP ${status}`;
   if (code) return `request failed (${code})`;
@@ -571,16 +640,45 @@ async function buildRuntimeStage(
   account: ResolvedCliqAccount | null,
   deps: CliqDoctorDeps,
   values: readonly string[],
+  oauthState: DoctorOAuthState,
 ): Promise<CliqDoctorStage> {
   if (!account) return skipped("runtime", "not run: config and secret resolution failed");
+  if (oauthState.rateLimited) {
+    return stage(
+      "runtime",
+      "fail",
+      [
+        formatOAuthRateLimitMessage(oauthState.rateLimited),
+        "passive webhook lifecycle expects POST /cliq/webhook",
+      ],
+      [OAUTH_RATE_LIMIT_REMEDIATION],
+      "oauth_rate_limit",
+    );
+  }
   // Durable-surface check (issue #344): `after_receive_record` only acks
   // after a durable record when the runtime exposes
   // `runtime.state.openChannelIngressQueue`. Without it the webhook falls
   // back to the pre-queue blocking behaviour, so the config is not optimal.
   const durable = durableSurfaceFinding(account, deps);
   try {
+    if (oauthState.fallbackStagger) {
+      await staggerDoctorOAuthCall(oauthState, "ZohoCliq.Webhooks.CREATE");
+    }
     const status = await deps.probeStatus(account);
     if (!status.ok) {
+      if (isOAuthRateLimitError(status.reason)) {
+        oauthState.rateLimited = new Error(status.reason);
+        return stage(
+          "runtime",
+          "fail",
+          [
+            formatOAuthRateLimitMessage(oauthState.rateLimited),
+            "passive webhook lifecycle expects POST /cliq/webhook",
+          ],
+          [OAUTH_RATE_LIMIT_REMEDIATION],
+          "oauth_rate_limit",
+        );
+      }
       return stage(
         "runtime",
         "fail",
@@ -613,6 +711,16 @@ async function buildRuntimeStage(
       ],
     );
   } catch (err) {
+    if (isOAuthRateLimitError(err)) {
+      oauthState.rateLimited = err;
+      return stage(
+        "runtime",
+        "fail",
+        [formatOAuthRateLimitMessage(err)],
+        [OAUTH_RATE_LIMIT_REMEDIATION],
+        "oauth_rate_limit",
+      );
+    }
     return stage(
       "runtime",
       "fail",
@@ -681,13 +789,38 @@ async function buildOAuthStage(
   account: ResolvedCliqAccount | null,
   client: CliqDoctorClient | null,
   values: readonly string[],
+  oauthState: DoctorOAuthState,
 ): Promise<CliqDoctorStage> {
   if (!account || !client) return skipped("oauth", "not run: config and secret resolution failed");
+  if (oauthState.rateLimited) {
+    return stage(
+      "oauth",
+      "fail",
+      [formatOAuthRateLimitMessage(oauthState.rateLimited)],
+      [OAUTH_RATE_LIMIT_REMEDIATION],
+      "oauth_rate_limit",
+    );
+  }
   const evidence: string[] = [];
   try {
+    await staggerDoctorOAuthCall(oauthState, "ZohoCliq.Webhooks.CREATE");
     await client.getAccessToken("ZohoCliq.Webhooks.CREATE");
-    evidence.push("client_credentials grant passed for ZohoCliq.Webhooks.CREATE");
+    evidence.push(
+      oauthState.prefetched
+        ? "client_credentials grant passed (reused cached multi-scope token across doctor scopes)"
+        : "client_credentials grant passed for ZohoCliq.Webhooks.CREATE",
+    );
   } catch (err) {
+    if (isOAuthRateLimitError(err)) {
+      oauthState.rateLimited = err;
+      return stage(
+        "oauth",
+        "fail",
+        [formatOAuthRateLimitMessage(err)],
+        [OAUTH_RATE_LIMIT_REMEDIATION],
+        "oauth_rate_limit",
+      );
+    }
     return stage(
       "oauth",
       "fail",
@@ -707,10 +840,22 @@ async function buildOAuthStage(
     );
   }
   try {
+    await staggerDoctorOAuthCall(oauthState, "__refresh_token__");
     await client.getRefreshedAccessToken();
     evidence.push("refresh_token grant passed");
     return stage("oauth", "pass", evidence);
   } catch (err) {
+    if (isOAuthRateLimitError(err)) {
+      oauthState.rateLimited = err;
+      evidence.push(formatOAuthRateLimitMessage(err));
+      return stage(
+        "oauth",
+        "fail",
+        evidence,
+        [OAUTH_RATE_LIMIT_REMEDIATION],
+        "oauth_rate_limit",
+      );
+    }
     evidence.push(safeError(err, values));
     return stage(
       "oauth",
@@ -732,17 +877,23 @@ async function readGrantedScopes(
   client: CliqDoctorClient,
   capability: CliqCapability,
   hasRefreshToken: boolean,
+  oauthState: DoctorOAuthState,
 ): Promise<string[] | undefined> {
-  if (!client.getGrantedScopes) return undefined;
+  if (!client.getGrantedScopes || oauthState.rateLimited) return undefined;
   try {
     if (capability.grantType === "refresh_token") {
       if (!hasRefreshToken) return undefined;
+      await staggerDoctorOAuthCall(oauthState, "__refresh_token__");
       await client.getRefreshedAccessToken();
       return client.getGrantedScopes("refresh_token");
     }
+    await staggerDoctorOAuthCall(oauthState, capability.scope);
     await client.getAccessToken(capability.scope);
     return client.getGrantedScopes("client_credentials", capability.scope);
-  } catch {
+  } catch (err) {
+    if (isOAuthRateLimitError(err)) {
+      oauthState.rateLimited = err;
+    }
     return undefined;
   }
 }
@@ -753,8 +904,15 @@ async function buildCapabilitiesStage(
   deps: CliqDoctorDeps,
   values: readonly string[],
   sendExercised: boolean,
+  oauthState: DoctorOAuthState,
 ): Promise<CliqDoctorStage> {
   if (!account || !client) return skipped("capabilities", "not run: config and secret resolution failed");
+  if (oauthState.rateLimited) {
+    return skipped(
+      "capabilities",
+      "not run: Zoho rate-limited OAuth token requests in an earlier stage",
+    );
+  }
   // Three-way split: what we can prove, what has no safe probe, and what is
   // reported from consent only. Collapsing the last two would let an
   // unverifiable capability read as a verdict.
@@ -772,7 +930,12 @@ async function buildCapabilitiesStage(
   let failed = false;
   let warned = false;
   for (const capability of probeable) {
+    if (oauthState.rateLimited) break;
     try {
+      const scopeKey = capability.grantType === "refresh_token"
+        ? "__refresh_token__"
+        : capability.scope;
+      await staggerDoctorOAuthCall(oauthState, scopeKey);
       const token = capability.grantType === "refresh_token"
         ? await client.getRefreshedAccessToken()
         : await client.getAccessToken(capability.scope);
@@ -790,6 +953,12 @@ async function buildCapabilitiesStage(
         warned = true;
       }
     } catch (err) {
+      if (isOAuthRateLimitError(err)) {
+        oauthState.rateLimited = err;
+        evidence.push(`${capability.id}=fail (${formatOAuthRateLimitMessage(err)})`);
+        remediation.push(OAUTH_RATE_LIMIT_REMEDIATION);
+        return stage("capabilities", "fail", evidence, remediation, "oauth_rate_limit");
+      }
       evidence.push(`${capability.id}=fail (${safeError(err, values)})`);
       remediation.push(capability.missingHint);
       if (capability.optional) warned = true;
@@ -811,7 +980,12 @@ async function buildCapabilitiesStage(
       setupOnly.push(capability);
       continue;
     }
-    const granted = await readGrantedScopes(client, capability, Boolean(account.refreshToken));
+    const granted = await readGrantedScopes(client, capability, Boolean(account.refreshToken), oauthState);
+    if (oauthState.rateLimited) {
+      evidence.push(`${capability.id}=fail (${formatOAuthRateLimitMessage(oauthState.rateLimited)})`);
+      remediation.push(OAUTH_RATE_LIMIT_REMEDIATION);
+      return stage("capabilities", "fail", evidence, remediation, "oauth_rate_limit");
+    }
     if (!granted) {
       unprobeableRequired.push(capability);
     } else if (granted.includes(capability.scope)) {
@@ -855,7 +1029,12 @@ async function buildCapabilitiesStage(
         `reactions=unavailable (no refreshToken configured; ack reactions require ${reactionsCap.scope} on a user-context refresh token)`,
       );
     } else {
-      const granted = await readGrantedScopes(client, reactionsCap, true);
+      const granted = await readGrantedScopes(client, reactionsCap, true, oauthState);
+      if (oauthState.rateLimited) {
+        evidence.push(`reactions=fail (${formatOAuthRateLimitMessage(oauthState.rateLimited)})`);
+        remediation.push(OAUTH_RATE_LIMIT_REMEDIATION);
+        return stage("capabilities", "fail", evidence, remediation, "oauth_rate_limit");
+      }
       if (!granted) {
         evidence.push(
           `reactions=unverified (Zoho did not report scopes for the refresh_token token; no safe read-only probe exists for ${reactionsCap.scope})`,
@@ -893,8 +1072,15 @@ async function buildBotStage(
   client: CliqDoctorClient | null,
   deps: CliqDoctorDeps,
   values: readonly string[],
+  oauthState: DoctorOAuthState,
 ): Promise<CliqDoctorStage> {
   if (!account) return skipped("bot_handlers", "not run: config and secret resolution failed");
+  if (oauthState.rateLimited) {
+    return skipped(
+      "bot_handlers",
+      "not run: Zoho rate-limited OAuth token requests in an earlier stage",
+    );
+  }
   const inspectBot = deps.inspectBot ?? (
     client?.listBots && client.getBot && client.listBotSubscribers && client.readBotHandlerScript
       ? async () => toCliqDoctorBotInspection(await inspectCliqBot({
@@ -1100,13 +1286,20 @@ async function buildPublicWebhookStage(
   deps: CliqDoctorDeps,
   values: readonly string[],
   adoptHandlerUrl: boolean,
+  oauthState: DoctorOAuthState,
 ): Promise<CliqDoctorStage> {
   if (!account) return skipped("public_webhook", "not run: config and secret resolution failed");
   if (!publicWebhookUrl) {
+    if (oauthState.rateLimited) {
+      return skipped(
+        "public_webhook",
+        "not run: Zoho rate-limited OAuth token requests in an earlier stage",
+      );
+    }
     return buildMissingPublicWebhookStage(account, accountId, client, deps, values, adoptHandlerUrl);
   }
   try {
-    const readHandlers = handlerScriptReader(account, client);
+    const readHandlers = oauthState.rateLimited ? undefined : handlerScriptReader(account, client);
     const report = await deps.runPreflight({
       url: publicWebhookUrl,
       secret: account.webhookSecret,
@@ -1128,23 +1321,44 @@ async function buildDiscoveryStage(
   account: ResolvedCliqAccount | null,
   client: CliqDoctorClient | null,
   values: readonly string[],
+  oauthState: DoctorOAuthState,
 ): Promise<CliqDoctorStage> {
   if (!account || !client) return skipped("discovery", "not run: config and secret resolution failed");
+  if (oauthState.rateLimited) {
+    return skipped(
+      "discovery",
+      "not run: Zoho rate-limited OAuth token requests in an earlier stage",
+    );
+  }
   const evidence: string[] = [];
   const remediation: string[] = [];
   let failed = false;
   try {
+    await staggerDoctorOAuthCall(oauthState, "ZohoCliq.Users.READ");
     const users = await client.listUsers(1);
     evidence.push(`user directory read passed; returned ${users.length} entry in the one-item diagnostic page`);
   } catch (err) {
+    if (isOAuthRateLimitError(err)) {
+      oauthState.rateLimited = err;
+      evidence.push(`user directory read failed: ${formatOAuthRateLimitMessage(err)}`);
+      remediation.push(OAUTH_RATE_LIMIT_REMEDIATION);
+      return stage("discovery", "fail", evidence, remediation, "oauth_rate_limit");
+    }
     failed = true;
     evidence.push(`user directory read failed: ${safeError(err, values)}`);
     remediation.push("Grant ZohoCliq.Users.READ and verify the /api/v2/users endpoint.");
   }
   try {
+    await staggerDoctorOAuthCall(oauthState, "ZohoCliq.Channels.READ");
     const channels = await client.listChannels(1);
     evidence.push(`channel directory read passed; returned ${channels.length} entry in the one-item diagnostic page`);
   } catch (err) {
+    if (isOAuthRateLimitError(err)) {
+      oauthState.rateLimited = err;
+      evidence.push(`channel directory read failed: ${formatOAuthRateLimitMessage(err)}`);
+      remediation.push(OAUTH_RATE_LIMIT_REMEDIATION);
+      return stage("discovery", "fail", evidence, remediation, "oauth_rate_limit");
+    }
     failed = true;
     evidence.push(`channel directory read failed: ${safeError(err, values)}`);
     remediation.push("Grant ZohoCliq.Channels.READ and verify the /api/v2/channels endpoint.");
@@ -1415,17 +1629,36 @@ export async function runCliqDoctor(
   stages.push(config.result);
   const values = sensitiveValues(config.account);
   const client = config.account ? deps.getClient(config.account) : null;
-  stages.push(await buildRuntimeStage(config.account, deps, values));
-  stages.push(await buildOAuthStage(config.account, client, values));
+  const oauthState: DoctorOAuthState = {
+    prefetched: false,
+    fallbackStagger: false,
+    attemptedScopes: new Set<string>(),
+    sleep: deps.sleep ?? defaultDeps.sleep!,
+  };
+  if (config.account && client?.prefetchAccessToken) {
+    try {
+      await client.prefetchAccessToken(DOCTOR_CLIENT_CREDENTIALS_SCOPES);
+      oauthState.prefetched = true;
+    } catch (err) {
+      if (isOAuthRateLimitError(err)) {
+        oauthState.rateLimited = err;
+      } else if (isInvalidScopeError(err)) {
+        oauthState.fallbackStagger = true;
+      }
+    }
+  }
+  stages.push(await buildRuntimeStage(config.account, deps, values, oauthState));
+  stages.push(await buildOAuthStage(config.account, client, values, oauthState));
   stages.push(await buildCapabilitiesStage(
     config.account,
     client,
     deps,
     values,
     Boolean(options.outboundTest),
+    oauthState,
   ));
   const publicWebhookUrl = readPublicWebhookUrl(cfg, options.accountId);
-  stages.push(await buildBotStage(config.account, publicWebhookUrl, client, deps, values));
+  stages.push(await buildBotStage(config.account, publicWebhookUrl, client, deps, values, oauthState));
   stages.push(await buildPublicWebhookStage(
     config.account,
     options.accountId,
@@ -1434,8 +1667,9 @@ export async function runCliqDoctor(
     deps,
     values,
     Boolean(options.adoptHandlerUrl),
+    oauthState,
   ));
-  stages.push(await buildDiscoveryStage(config.account, client, values));
+  stages.push(await buildDiscoveryStage(config.account, client, values, oauthState));
   stages.push(await buildOutboundStage(
     options,
     config.account,
