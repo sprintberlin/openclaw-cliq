@@ -2519,6 +2519,7 @@ export async function dispatchCliqInbound(params: {
       account.streaming.mode !== "progress" || account.thinking?.mode !== "card",
     minEditIntervalMs:
       account.streamingMinEditIntervalMs ?? DEFAULT_CLIQ_STREAMING_MIN_EDIT_INTERVAL_MS,
+    finalDelivery: account.streaming.finalDelivery,
     signal: turnAbortSignal,
     logger: getCliqDefaultLogger(),
   });
@@ -2737,7 +2738,7 @@ export async function dispatchCliqInbound(params: {
       // `placeholderConsumed` is set true, and the delivery lifecycle
       // completes. This prevents the DM session from wedging when the
       // turn produced no reply block.
-      await deliver({ text: noticeText });
+      await deliver({ text: noticeText }, { failureNotice: true });
     } catch (err) {
       onError?.(err, { kind: "thinking-placeholder-cleanup" });
     }

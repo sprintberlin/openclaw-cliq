@@ -495,13 +495,37 @@ describe("cliq streaming manifest defaults (issue #181 and #207)", () => {
     expect(channelSchema.properties?.streaming?.properties?.minEditIntervalMs?.default).toBe(1000);
   });
 
+  it("declares streaming.finalDelivery in every schema copy defaulting to edit (issue #400)", () => {
+    const values = ["edit", "new"];
+    expect(channelSchema.properties?.streaming?.properties?.finalDelivery?.enum).toEqual(values);
+    expect(topLevelSchema.properties?.streaming?.properties?.finalDelivery?.enum).toEqual(values);
+    expect(accountSchema?.properties?.streaming?.properties?.finalDelivery?.enum).toEqual(values);
+    expect(topLevelAccountSchema?.properties?.streaming?.properties?.finalDelivery?.enum).toEqual(values);
+    expect(channelSchema.properties?.streaming?.properties?.finalDelivery?.default).toBe("edit");
+  });
+
   it("omitted streaming block resolves to partial mode and blockStreaming=true", () => {
     const resolved = resolveCliqConfig(cfgWith({
       clientId: "id", clientSecret: "s", botId: "b",
     }));
     expect(resolved.streaming.mode).toBe("partial");
+    expect(resolved.streaming.finalDelivery).toBe("edit");
     expect(resolved.blockStreaming).toBe(true);
     expect(resolved.streamingMinEditIntervalMs).toBe(1000);
+  });
+
+  it("resolves explicit streaming.finalDelivery=new and falls back to edit for unknown values", () => {
+    const resolvedNew = resolveCliqConfig(cfgWith({
+      clientId: "id", clientSecret: "s", botId: "b",
+      streaming: { mode: "progress", finalDelivery: "new" },
+    }));
+    expect(resolvedNew.streaming.finalDelivery).toBe("new");
+
+    const resolvedInvalid = resolveCliqConfig(cfgWith({
+      clientId: "id", clientSecret: "s", botId: "b",
+      streaming: { mode: "progress", finalDelivery: "bogus" as unknown as "edit" },
+    }));
+    expect(resolvedInvalid.streaming.finalDelivery).toBe("edit");
   });
 
   it("resolves explicit streaming.mode=progress with progress subconfig", () => {

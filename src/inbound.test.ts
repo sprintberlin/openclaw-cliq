@@ -9266,5 +9266,52 @@ describe("progress-mode single-message guarantee & in-flight Deluge retry (issue
         vi.useRealTimers();
       }
     });
+
+    it("delivers final answer as a new message and retires draft when streaming.finalDelivery is new (#400)", async () => {
+      const client = makeProgressClient();
+      const runtime = makeProgressRuntime(async (turn) => {
+        await turn.replyOptions?.onToolStart?.({ name: "Read" });
+        await turn.delivery.deliver({ text: "Fresh final answer" }, { kind: "final", final: true });
+      });
+      await dispatchCliqInbound({
+        runtime,
+        cfg,
+        account: {
+          ...progressAccount(),
+          streaming: { mode: "progress", progress: {}, finalDelivery: "new" },
+        },
+        parsed: parseCliqWebhookPayload(dmPayload({ eventId: "evt-final-new", message: "hello" }))!,
+        client,
+      });
+
+      const ops = client.ops.map((op) => op.op);
+      const sendTexts = client.ops.filter((op) => op.op === "send").map((op) => op.text);
+      expect(sendTexts.at(-1)).toBe("Fresh final answer");
+      expect(ops.lastIndexOf("send")).toBeLessThan(ops.indexOf("delete"));
+      expect(client.ops.some((op) => op.op === "edit" && op.text === "Fresh final answer")).toBe(false);
+    });
+
+    it("keeps failure notice editing the placeholder in place when streaming.finalDelivery is new (#400)", async () => {
+      const client = makeProgressClient();
+      const runtime = makeProgressRuntime(async () => {
+        // Emit no reply so cleanupStrayPlaceholder routes failureText through deliver.
+      });
+      await dispatchCliqInbound({
+        runtime,
+        cfg,
+        account: {
+          ...progressAccount(),
+          streaming: { mode: "progress", progress: {}, finalDelivery: "new" },
+        },
+        parsed: parseCliqWebhookPayload(dmPayload({ eventId: "evt-final-new-fail", message: "oops" }))!,
+        client,
+      });
+
+      const sends = client.ops.filter((op) => op.op === "send");
+      const edits = client.ops.filter((op) => op.op === "edit");
+      expect(sends).toHaveLength(1); // placeholder only
+      expect(edits.at(-1)?.text).toBe("⚠️ Couldn't process that message.");
+      expect(client.ops.filter((op) => op.op === "delete")).toHaveLength(0);
+    });
   });
 });

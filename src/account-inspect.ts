@@ -106,6 +106,8 @@ export interface InspectedCliqAccountConfig {
   streamingPreview: "on" | "off";
   /** Minimum wall-clock distance between two in-place preview edits of one draft. */
   streamingMinEditIntervalMs?: number;
+  /** How a visible final answer replaces an active draft ("edit" | "new", issue #400). */
+  streamingFinalDelivery?: "edit" | "new";
   /** Per-family resolved REST API generation (dmPost / channelPost / channelCard / delete). */
   apiVersion: Record<CliqApiFamily, CliqApiVersion>;
 }
@@ -307,6 +309,9 @@ export function inspectCliqAccount(params: {
           ? "off"
           : "on"),
       streamingMinEditIntervalMs: resolved?.streamingMinEditIntervalMs,
+      streamingFinalDelivery: resolved
+        ? (resolved.streaming.finalDelivery ?? "edit")
+        : (section?.streaming?.finalDelivery === "new" ? "new" : "edit"),
       apiVersion: {
         dmPost: resolveCliqApiVersion(resolved?.apiVersion, "dmPost"),
         channelPost: resolveCliqApiVersion(resolved?.apiVersion, "channelPost"),
