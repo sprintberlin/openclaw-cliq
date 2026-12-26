@@ -42,7 +42,67 @@ const KNOWN_OAUTH_ERROR_CODES: ReadonlySet<string> = new Set([
   "invalid_code",
   "invalid_scope",
   "oauthtoken_scope_invalid",
+  "rate_limited",
 ]);
+
+const ZOHO_OAUTH_RATE_LIMIT_BODY_RE =
+  /too many requests|rate[_ -]?limit(?:ed|\s+exceeded)?/i;
+
+/**
+ * Normalize a comma-separated OAuth scope string into a deduplicated list of
+ * trimmed non-empty scope names.
+ */
+function parseScopeList(raw: string): string[] {
+  return [...new Set(raw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];
+}
+
+/**
+ * Detect whether a Zoho OAuth token endpoint response indicates rate limiting.
+ * Zoho EU returns HTTP 400 ("Access Denied: You have made too many requests
+ * continuously.") in addition to standard HTTP 429 responses.
+ */
+export function isZohoOAuthRateLimitResponse(status: number, body: string): boolean {
+  if (status === 429) return true;
+  if (status !== 400 && status !== 403 && status !== 503) return false;
+  return ZOHO_OAUTH_RATE_LIMIT_BODY_RE.test(body);
+}
+
+/**
+ * Error thrown when Zoho OAuth rate-limits token requests (HTTP 429 or Zoho's
+ * HTTP 400 "too many requests continuously" response), or while a client-side
+ * cooldown after such a response is active. Never echoes the raw response body.
+ */
+export class CliqOAuthRateLimitError extends Error {
+  readonly status: number;
+  readonly code = "rate_limited" as const;
+  readonly retryAfterMs?: number;
+  readonly grant: "client_credentials" | "refresh_token";
+
+  constructor(
+    status: number,
+    grant: "client_credentials" | "refresh_token",
+    retryAfterMs?: number,
+  ) {
+    const label = grant === "refresh_token" ? "refresh token" : "token";
+    const retryHint =
+      retryAfterMs !== undefined && retryAfterMs > 0
+        ? ` (retry after ${Math.ceil(retryAfterMs / 1000)}s)`
+        : "";
+    super(
+      `cliq: OAuth ${label} request failed (${status}): rate_limited — Zoho rate-limited OAuth token requests${retryHint}; wait before retrying (cached gateway tokens remain usable)`,
+    );
+    this.name = "CliqOAuthRateLimitError";
+    this.status = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 0;
+    this.grant = grant;
+    if (retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+      this.retryAfterMs = retryAfterMs;
+    }
+  }
+}
+
+export function isCliqOAuthRateLimitError(err: unknown): err is CliqOAuthRateLimitError {
+  return err instanceof CliqOAuthRateLimitError;
+}
 
 function extractKnownOAuthErrorCode(body: string): string | undefined {
   const trimmed = body.trim();
@@ -1956,7 +2016,10 @@ function parseCliqDeleteResult(body: string): boolean {
 }
 
 export class CliqClient {
-  private readonly tokens = new Map<string, { token: string; expiresAt: number }>();
+  private readonly tokens = new Map<string, { token: string; expiresAt: number; scopes?: string[] }>();
+  private oauthRateLimitedUntil = 0;
+  private oauthRateLimitStatus = 429;
+  private static readonly DEFAULT_OAUTH_RATE_LIMIT_COOLDOWN_MS = 60_000;
   private readonly retryOptions: RetryBackoffOptions;
   private readonly logger: CliqLogger;
   /**
@@ -2005,14 +2068,67 @@ export class CliqClient {
   /**
    * Scopes Zoho reported when it minted the token for this grant, or
    * `undefined` when no token was minted yet or Zoho reported none.
-   * `client_credentials` is keyed by the requested scope.
+   * `client_credentials` is keyed by the requested scope, and also checks
+   * any still-valid multi-scope cached token whose Zoho-reported scopes cover
+   * the requested scope(s).
    */
   getGrantedScopes(
     grant: "client_credentials" | "refresh_token",
     scope?: string,
   ): string[] | undefined {
     const key = grant === "refresh_token" ? CliqClient.REFRESH_TOKEN_KEY : scope;
-    return key ? this.grantedScopes.get(key) : undefined;
+    if (!key) return undefined;
+    const direct = this.grantedScopes.get(key);
+    if (direct) return direct;
+    if (grant === "refresh_token") return undefined;
+    const requested = parseScopeList(key);
+    if (requested.length === 0) return undefined;
+    const now = Date.now();
+    for (const [cacheKey, entry] of this.tokens.entries()) {
+      if (cacheKey === CliqClient.REFRESH_TOKEN_KEY) continue;
+      if (now >= entry.expiresAt - 60_000) continue;
+      const reported = this.grantedScopes.get(cacheKey);
+      if (!reported) continue;
+      if (requested.every((s) => reported.includes(s))) return reported;
+    }
+    return undefined;
+  }
+
+  private findValidCachedToken(
+    scope: string,
+    requestedScopes: readonly string[],
+    now: number,
+  ): { token: string; expiresAt: number; scopes?: string[] } | undefined {
+    const direct = this.tokens.get(scope);
+    if (direct && now < direct.expiresAt - 60_000) return direct;
+    if (requestedScopes.length === 0) return undefined;
+    for (const [cacheKey, entry] of this.tokens.entries()) {
+      if (cacheKey === CliqClient.REFRESH_TOKEN_KEY) continue;
+      if (now >= entry.expiresAt - 60_000) continue;
+      if (!entry.scopes || entry.scopes.length === 0) continue;
+      if (requestedScopes.every((s) => entry.scopes!.includes(s))) return entry;
+    }
+    return undefined;
+  }
+
+  private throwIfOAuthRateLimited(
+    grant: "client_credentials" | "refresh_token",
+    now: number,
+  ): void {
+    const remainingMs = this.oauthRateLimitedUntil - now;
+    if (remainingMs > 0) {
+      throw new CliqOAuthRateLimitError(this.oauthRateLimitStatus, grant, remainingMs);
+    }
+  }
+
+  private recordOAuthRateLimit(status: number, retryAfterRaw: string | null | undefined): number | undefined {
+    const retryAfterMs = parseRetryAfterMs(retryAfterRaw);
+    const cooldownMs = retryAfterMs !== undefined && retryAfterMs > 0
+      ? retryAfterMs
+      : CliqClient.DEFAULT_OAUTH_RATE_LIMIT_COOLDOWN_MS;
+    this.oauthRateLimitStatus = status;
+    this.oauthRateLimitedUntil = Date.now() + cooldownMs;
+    return retryAfterMs;
   }
 
   constructor(
@@ -2081,13 +2197,26 @@ export class CliqClient {
     );
   }
 
+  /**
+   * Pre-fetch a single multi-scope `client_credentials` token covering all
+   * supplied scopes so subsequent per-scope calls reuse the cached token
+   * instead of hitting `/oauth/v2/token` once per scope.
+   */
+  async prefetchAccessToken(scopes: readonly string[]): Promise<string> {
+    const normalized = parseScopeList(scopes.join(","));
+    if (normalized.length === 0) return this.getAccessToken();
+    return this.getAccessToken(normalized.join(","));
+  }
+
   async getAccessToken(scope = "ZohoCliq.Webhooks.CREATE", assertReadCurrent?: ChannelReadAssertion): Promise<string> {
     const now = Date.now();
-    const cached = this.tokens.get(scope);
-    if (cached && now < cached.expiresAt - 60_000) {
+    const requestedScopes = parseScopeList(scope);
+    const cached = this.findValidCachedToken(scope, requestedScopes, now);
+    if (cached) {
       assertReadCurrent?.();
       return cached.token;
     }
+    this.throwIfOAuthRateLimited("client_credentials", now);
     const url = new URL(`${this.oauthBase}/oauth/v2/token`);
     url.searchParams.set("grant_type", "client_credentials");
     url.searchParams.set("client_id", this.clientId);
@@ -2100,6 +2229,16 @@ export class CliqClient {
     );
     if (!res.ok) {
       const body = await res.text().catch(() => "");
+      if (isZohoOAuthRateLimitResponse(res.status, body)) {
+        const retryAfterMs = this.recordOAuthRateLimit(
+          res.status,
+          res.headers?.get?.("retry-after"),
+        );
+        this.logger.error?.(
+          `[cliq] oauth: token request failed status=${res.status} scope=${scope} code=rate_limited`,
+        );
+        throw new CliqOAuthRateLimitError(res.status, "client_credentials", retryAfterMs);
+      }
       const code = extractKnownOAuthErrorCode(body);
       this.logger.error?.(
         `[cliq] oauth: token request failed status=${res.status} scope=${scope}${code ? ` code=${code}` : ""}`,
@@ -2119,9 +2258,11 @@ export class CliqClient {
     }
     this.maybeCorrectApiBaseFromApiDomain(data.api_domain);
     this.recordGrantedScopes(scope, (data as { scope?: unknown }).scope);
+    const coveredScopes = this.grantedScopes.get(scope) ?? requestedScopes;
     this.tokens.set(scope, {
       token: data.access_token,
       expiresAt: now + (data.expires_in ?? 3600) * 1000,
+      scopes: coveredScopes,
     });
     this.logger.debug?.(
       `[cliq] oauth: access token acquired (scope=${scope} expires_in=${data.expires_in ?? 3600}s)`,
@@ -2153,6 +2294,7 @@ export class CliqClient {
       assertReadCurrent?.();
       return cached.token;
     }
+    this.throwIfOAuthRateLimited("refresh_token", now);
     const url = new URL(`${this.oauthBase}/oauth/v2/token`);
     url.searchParams.set("grant_type", "refresh_token");
     url.searchParams.set("client_id", this.clientId);
@@ -2165,6 +2307,16 @@ export class CliqClient {
     );
     if (!res.ok) {
       const body = await res.text().catch(() => "");
+      if (isZohoOAuthRateLimitResponse(res.status, body)) {
+        const retryAfterMs = this.recordOAuthRateLimit(
+          res.status,
+          res.headers?.get?.("retry-after"),
+        );
+        this.logger.error?.(
+          `[cliq] oauth: refresh token request failed status=${res.status} code=rate_limited`,
+        );
+        throw new CliqOAuthRateLimitError(res.status, "refresh_token", retryAfterMs);
+      }
       const code = extractKnownOAuthErrorCode(body);
       this.logger.error?.(
         `[cliq] oauth: refresh token request failed status=${res.status}${code ? ` code=${code}` : ""}`,

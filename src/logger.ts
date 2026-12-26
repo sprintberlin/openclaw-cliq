@@ -92,6 +92,7 @@ const SAFE_ERROR_NAMES = new Set([
   "TimeoutError",
   "CliqSendError",
   "CliqChatHistoryHttpError",
+  "CliqOAuthRateLimitError",
 ]);
 const SAFE_CODE = /^[A-Z][A-Z0-9_]{1,63}$/;
 const SAFE_SYSCALLS = new Set([
@@ -116,6 +117,7 @@ const KNOWN_OAUTH_ERROR_CODES = new Set([
   "invalid_code",
   "invalid_scope",
   "oauthtoken_scope_invalid",
+  "rate_limited",
 ]);
 
 const KNOWN_HISTORY_ERROR_CODES = new Set([
@@ -170,6 +172,9 @@ function readOAuthDiagnostic(message: string): { code?: string; status?: string 
   if (remainder === "") return { status: statusMatch[1] };
   if (!remainder.startsWith(": ")) return undefined;
   const code = remainder.slice(2);
+  if (code === "rate_limited" || code.startsWith("rate_limited — ")) {
+    return { code: "rate_limited", status: statusMatch[1] };
+  }
   if (!KNOWN_OAUTH_ERROR_CODES.has(code)) return undefined;
   return { code, status: statusMatch[1] };
 }
@@ -182,6 +187,9 @@ function readSafeCode(node: object): string | undefined {
     readStringSafely(node, "name") === "CliqChatHistoryHttpError" &&
     KNOWN_HISTORY_ERROR_CODES.has(code)
   ) {
+    return code;
+  }
+  if (readStringSafely(node, "name") === "CliqOAuthRateLimitError" && code === "rate_limited") {
     return code;
   }
   return undefined;
