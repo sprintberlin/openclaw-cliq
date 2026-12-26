@@ -146,12 +146,22 @@ describe("cliq oauth-exchange command (issue #248)", () => {
   });
 
   it("aggregates missing inputs into a single diagnostic line", async () => {
-    const { deps, errors } = createDeps();
-    const code = await runCliqOAuthExchangeCommand({ cfg: { channels: { cliq: {} } } as never }, deps);
-    expect(code).toBe(2);
-    expect(errors.join("\n")).toContain(
-      "Missing required inputs: clientId (--client-id or $CLIQ_CLIENT_ID), clientSecret ($CLIQ_CLIENT_SECRET), authorization code",
-    );
+    const envNames = [CLIQ_CLIENT_ID_ENV, CLIQ_CLIENT_SECRET_ENV, CLIQ_AUTH_CODE_ENV] as const;
+    const original = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
+    for (const name of envNames) delete process.env[name];
+    try {
+      const { deps, errors } = createDeps();
+      const code = await runCliqOAuthExchangeCommand({ cfg: { channels: { cliq: {} } } as never }, deps);
+      expect(code).toBe(2);
+      expect(errors.join("\n")).toContain(
+        "Missing required inputs: clientId (--client-id or $CLIQ_CLIENT_ID), clientSecret ($CLIQ_CLIENT_SECRET), authorization code",
+      );
+    } finally {
+      for (const name of envNames) {
+        if (original[name] === undefined) delete process.env[name];
+        else process.env[name] = original[name];
+      }
+    }
   });
 
   it("accepts client credentials from the environment before any Cliq config exists", async () => {

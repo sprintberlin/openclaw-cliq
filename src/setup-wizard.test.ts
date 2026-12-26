@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { FULL_SCOPE_STRING } from "./capabilities.js";
 import { validateGeneratedCliqConfig } from "./config-validation.js";
 import {
@@ -77,6 +77,25 @@ function makeScriptedPrompter(
   };
   return { prompter, calls };
 }
+
+const CLIQ_CREDENTIAL_ENV_NAMES = Object.values(CLIQ_ENV_VARS);
+let savedCliqEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  savedCliqEnv = Object.fromEntries(
+    CLIQ_CREDENTIAL_ENV_NAMES.map((name) => [name, process.env[name]]),
+  );
+  for (const name of CLIQ_CREDENTIAL_ENV_NAMES) {
+    delete process.env[name];
+  }
+});
+
+afterEach(() => {
+  for (const name of CLIQ_CREDENTIAL_ENV_NAMES) {
+    if (savedCliqEnv[name] === undefined) delete process.env[name];
+    else process.env[name] = savedCliqEnv[name];
+  }
+});
 
 describe("isCliqChannelConfigured", () => {
   it("returns true when OAuth credentials, botId, and webhookSecret are set", () => {
