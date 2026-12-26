@@ -28,8 +28,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
+import { CLIQ_NATIVE_MESSAGE_ID_SOURCES } from "./inbound-diagnostics.js";
+
+const VALID_NATIVE_ID_SOURCES = new Set<string>(CLIQ_NATIVE_MESSAGE_ID_SOURCES);
+const MAX_PENDING_CAPTURE_PATHS = 64;
 
 export const CLIQ_DEBUG_CAPTURE_MAX_EVENTS = 20;
 
@@ -309,9 +313,77 @@ function writeFileAtomicMode600(path: string, content: string): void {
 
 /** Process-local fast path once an account auto-disables. */
 const autoDisabledKeys = new Set<string>();
+/** Bounded in-memory index mapping an event to its freshly written capture file. */
+const pendingCapturePaths = new Map<string, { path: string; captureDir: string }>();
 
 export function resetCliqDebugCaptureCacheForTest(): void {
   autoDisabledKeys.clear();
+  pendingCapturePaths.clear();
+}
+
+function captureMessageKey(accountId: string | null | undefined, messageId: string): string {
+  return `${normalizeAccountKey(accountId)}\0${messageId}`;
+}
+
+/**
+ * Remember the capture file path for an event whose initial payload lacked a
+ * native id so a later `chat.history.id` resolution can update the capture
+ * file header without creating a second file or touching `maxEvents`.
+ */
+export function rememberCliqCapturePathForMessage(params: {
+  accountId?: string | null;
+  messageId?: string;
+  path?: string;
+  captureDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): void {
+  const messageId = params.messageId?.trim();
+  const path = params.path?.trim();
+  if (!messageId || !path) return;
+  const captureDir = resolve(params.captureDir ?? resolveCliqDebugCaptureDir(params.env));
+  const resolvedPath = resolve(path);
+  if (dirname(resolvedPath) !== captureDir) return;
+  if (pendingCapturePaths.size >= MAX_PENDING_CAPTURE_PATHS) {
+    const oldest = pendingCapturePaths.keys().next().value;
+    if (oldest !== undefined) pendingCapturePaths.delete(oldest);
+  }
+  pendingCapturePaths.set(captureMessageKey(params.accountId, messageId), {
+    path: resolvedPath,
+    captureDir,
+  });
+}
+
+/**
+ * Atomically update a previously captured file's `nativeMessageIdSource`
+ * header from `"none"` to a validated source (for example `"chat.history.id"`).
+ * Zero filesystem access unless `rememberCliqCapturePathForMessage` stored a
+ * path for this event. Never throws.
+ */
+export function updateCliqCaptureNativeMessageIdSource(params: {
+  accountId?: string | null;
+  messageId?: string;
+  source: string;
+}): boolean {
+  const messageId = params.messageId?.trim();
+  if (!messageId || !VALID_NATIVE_ID_SOURCES.has(params.source) || params.source === "none") {
+    return false;
+  }
+  const key = captureMessageKey(params.accountId, messageId);
+  const entry = pendingCapturePaths.get(key);
+  if (!entry) return false;
+  pendingCapturePaths.delete(key);
+  try {
+    if (dirname(entry.path) !== entry.captureDir) return false;
+    const parsed = JSON.parse(readFileSync(entry.path, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const record = parsed as Record<string, unknown>;
+    if (record.nativeMessageIdSource !== "none") return false;
+    record.nativeMessageIdSource = params.source;
+    writeFileAtomicMode600(entry.path, JSON.stringify(record, null, 2));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -366,7 +438,7 @@ export function captureCliqRedactedPayload(params: {
         ? params.handlerSchema
         : "missing";
     const safeSource =
-      params.nativeMessageIdSource && SAFE_TOKEN_PATTERN.test(params.nativeMessageIdSource)
+      params.nativeMessageIdSource && VALID_NATIVE_ID_SOURCES.has(params.nativeMessageIdSource)
         ? params.nativeMessageIdSource
         : "none";
 
