@@ -11,6 +11,13 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in `channels.cliq.streaming.finalDelivery: "new"` to deliver final answers as a new message (#400).**
+  - Added `channels.cliq.streaming.finalDelivery` (`"edit"` default | `"new"`; declared in all four manifest schema blocks and `account-inspect`).
+  - With `"new"`, when a progress or placeholder/partial/block draft exists and the turn ends with a visible final answer, the plugin sends the final answer as a **new** message first and then retires the draft: deleting it when delete succeeds (reusing `deleteProgressDraft` / `clearProgressDraft` and #352's per-chat refusal cache), or falling back to editing it to a short quiet closing line (`✓`).
+  - If sending the new final message fails before any chunk lands, the draft is kept (never deleted) and edited in place as a fallback so the answer is never lost. Works for DMs and channels, `thinking.mode: "placeholder"` and `"card"`, and `streaming.mode: "progress"`, `"partial"`, `"block"`, and `"off"`. For media, cards, and chunked long replies, only the first outbound message replaces the edit (captions ride with the media upload instead of duplicating in the draft). Silent `NO_REPLY` turns and `failureNotice` edits keep their existing behavior unchanged. No new OAuth scope.
+
 ### Fixed
 
 - Stop posting a second eager thinking placeholder when a different DM arrives while another DM turn is already active on the same `(account, session, target)` lane (#385). Dispatch still proceeds normally so Core can accept a steer into the active run or queue a follow-up (whose reply is still delivered on its own path), while sequential turns and other DM lanes still receive a fresh placeholder. When a placeholder or progress draft cleanup cannot retire the bubble because both delete (`delete_unsupported` / failure) and the fallback `" "` edit (e.g. HTTP 400 `format_rejected`) fail, log a redacted `warn` line (`thinking placeholder unretired` / `progress draft unretired`) alongside the existing `thinking-placeholder-cleanup` error callback so the unretired bubble is reported accurately instead of appearing resolved. No new config field or OAuth scope.

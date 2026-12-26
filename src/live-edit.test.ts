@@ -3469,3 +3469,416 @@ describe("createLiveEditDeliver — abort signal cancels timers (#351)", () => {
     });
   });
 });
+
+describe("createLiveEditDeliver — streaming.finalDelivery: \"new\" (issue #400)", () => {
+  it("progress mode DM: sends final as a new message FIRST, then deletes the progress draft", async () => {
+    const order: string[] = [];
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const baseSend = fake.sendMessage;
+    const baseDelete = fake.deleteMessage;
+    fake.sendMessage = vi.fn(async (o) => {
+      order.push(`send:${o.text}`);
+      return await baseSend(o);
+    });
+    fake.deleteMessage = vi.fn(async (o) => {
+      order.push(`delete:${o.messageId}`);
+      return await baseDelete(o);
+    });
+
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+
+    await deliver({ text: "Working on step 1" }, { progress: true, rendered: true });
+    await deliver({ text: "Final answer" }, { kind: "final", final: true });
+
+    expect(order).toEqual([
+      "send:Working on step 1",
+      "send:Final answer",
+      "delete:m1",
+    ]);
+    expect(fake.edits).toHaveLength(0);
+    expect(getLiveEditProgressDraftActive(deliver)).toBe(false);
+    expect(getLiveEditPlaceholderConsumed(deliver)).toBe(true);
+  });
+
+  it("progress mode channel: resolves chatId, sends final as a new message FIRST, then deletes draft", async () => {
+    const order: string[] = [];
+    const fake = makeFakeClient({ channelChatId: "CT_team" });
+    const baseSend = fake.sendMessage;
+    const baseDelete = fake.deleteMessage;
+    fake.sendMessage = vi.fn(async (o) => {
+      order.push(`send:${o.text}`);
+      return await baseSend(o);
+    });
+    fake.deleteMessage = vi.fn(async (o) => {
+      order.push(`delete:${o.chatId}:${o.messageId}`);
+      return await baseDelete(o);
+    });
+
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "team",
+      isDm: false,
+      enabled: true,
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+
+    await deliver({ text: "Working" }, { progress: true, rendered: true });
+    await deliver({ text: "Channel final" }, { kind: "final", final: true });
+
+    expect(order).toEqual([
+      "send:Working",
+      "send:Channel final",
+      "delete:CT_team:m1",
+    ]);
+    expect(fake.edits).toHaveLength(0);
+  });
+
+  it("falls back to a quiet closing-line edit when delete fails or is unsupported", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1", deleteFails: true });
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+
+    await deliver({ text: "Working\n\nStep 1" }, { progress: true, rendered: true });
+    await deliver({ text: "Done!" }, { kind: "final", final: true });
+
+    expect(fake.sends.map((s) => s.text)).toEqual(["Done!"]);
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-1" }]);
+    expect(fake.edits.map((e) => e.text)).toEqual(["Working\n\nStep 1", "✓"]);
+    expect(getLiveEditProgressDraftActive(deliver)).toBe(false);
+  });
+
+  it("keeps the already-sent final and logs warn when both delete and closing-line edit fail", async () => {
+    const logs: string[] = [];
+    const logger: CliqLogger = {
+      warn: (msg) => logs.push(msg),
+    };
+    const fake = makeFakeClient({ dmChatId: "chat-u1", deleteFails: true });
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+      logger,
+    });
+
+    await deliver({ text: "Working" }, { progress: true, rendered: true });
+    fake.editMessage = vi.fn(async () => {
+      throw new CliqSendError("format_rejected", 400, "edit rejected");
+    });
+    await expect(
+      deliver({ text: "Final survives" }, { kind: "final", final: true }),
+    ).resolves.toBeUndefined();
+
+    expect(fake.sends.map((s) => s.text)).toEqual(["Final survives"]);
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-1" }]);
+    expect(logs.some((l) => l.includes("unretired") && l.includes("delete=failed"))).toBe(true);
+    expect(getLiveEditProgressDraftActive(deliver)).toBe(false);
+  });
+
+  it("send failure keeps the draft (never deletes) and falls back to editing it in place", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const logs: string[] = [];
+    const logger: CliqLogger = { warn: (msg) => logs.push(msg) };
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+      logger,
+    });
+
+    await deliver({ text: "Working on a very long step" }, { progress: true, rendered: true });
+    fake.sendMessage = vi.fn(async () => {
+      throw new Error("send rejected");
+    });
+
+    await expect(
+      deliver({ text: "OK" }, { kind: "final", final: true }),
+    ).resolves.toBeUndefined();
+
+    expect(fake.deletes).toHaveLength(0);
+    expect(fake.edits.map((e) => e.text)).toEqual(["Working on a very long step", "OK"]);
+    expect(logs.some((l) => l.includes("fell back to draft edit"))).toBe(true);
+  });
+
+  it("send failure plus fallback edit failure keeps the draft and rethrows the send error", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1", editFails: true, dmSendFails: true });
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+
+    await expect(
+      deliver({ text: "Final" }, { kind: "final", final: true }),
+    ).rejects.toThrow("send rejected");
+
+    expect(fake.deletes).toHaveLength(0);
+    expect(fake.edits).toHaveLength(1);
+    expect(getLiveEditDeliverStats(deliver)?.editFailures).toBe(1);
+  });
+
+  it("card placeholder (uneditable): sends final first, deletes card draft, and keeps card on send failure", async () => {
+    const order: string[] = [];
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const baseSend = fake.sendMessage;
+    const baseDelete = fake.deleteMessage;
+    fake.sendMessage = vi.fn(async (o) => {
+      order.push(`send:${o.text}`);
+      return await baseSend(o);
+    });
+    fake.deleteMessage = vi.fn(async (o) => {
+      order.push(`delete:${o.messageId}`);
+      return await baseDelete(o);
+    });
+
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "card-1", chatId: "chat-u1", text: "Generating…" },
+      initialDraftEditable: false,
+      finalDelivery: "new",
+    });
+    await deliver({ text: "Card final" }, { kind: "final", final: true });
+    expect(order).toEqual(["send:Card final", "delete:card-1"]);
+    expect(fake.edits).toHaveLength(0);
+
+    const failing = makeFakeClient({ dmChatId: "chat-u1", dmSendFails: true });
+    const d2 = createLiveEditDeliver({
+      client: failing,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "card-2", chatId: "chat-u1", text: "Generating…" },
+      initialDraftEditable: false,
+      finalDelivery: "new",
+    });
+    await expect(d2({ text: "Card final" }, { kind: "final", final: true })).rejects.toThrow(
+      "send rejected",
+    );
+    expect(failing.deletes).toHaveLength(0);
+    expect(failing.edits).toHaveLength(0);
+  });
+
+  it("streaming.mode off (enabled=false): sends final new message then retires placeholder; failureNotice edits in place", async () => {
+    const order: string[] = [];
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const baseSend = fake.sendMessage;
+    const baseDelete = fake.deleteMessage;
+    fake.sendMessage = vi.fn(async (o) => {
+      order.push(`send:${o.text}`);
+      return await baseSend(o);
+    });
+    fake.deleteMessage = vi.fn(async (o) => {
+      order.push(`delete:${o.messageId}`);
+      return await baseDelete(o);
+    });
+
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: false,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      finalDelivery: "new",
+    });
+    await deliver({ text: "Legacy final" }, { kind: "final", final: true });
+    expect(order).toEqual(["send:Legacy final", "delete:ph-1"]);
+    expect(fake.edits).toHaveLength(0);
+
+    const noticeFake = makeFakeClient({ dmChatId: "chat-u1" });
+    const noticeDeliver = createLiveEditDeliver({
+      client: noticeFake,
+      to: "u1",
+      isDm: true,
+      enabled: false,
+      initialDraft: { messageId: "ph-2", chatId: "chat-u1", text: "💭 …" },
+      finalDelivery: "new",
+    });
+    await noticeDeliver({ text: "⚠️ Couldn't process that message." }, { failureNotice: true });
+    expect(noticeFake.sends).toHaveLength(0);
+    expect(noticeFake.deletes).toHaveLength(0);
+    expect(noticeFake.edits).toEqual([
+      { chatId: "chat-u1", messageId: "ph-2", text: "⚠️ Couldn't process that message." },
+    ]);
+  });
+
+  it("partial mode: snapshots edit the draft, shorter final sends as new message and retires draft", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+
+    await deliver({ text: "Hello world, this is a draft preview" }, { snapshot: true });
+    await deliver({ text: "Hello world" }, { kind: "final", final: true });
+
+    expect(fake.edits.map((e) => e.text)).toEqual(["Hello world, this is a draft preview"]);
+    expect(fake.sends.map((s) => s.text)).toEqual(["Hello world"]);
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-1" }]);
+  });
+
+  it("block mode: duplicate final block still sends a new message and retires the draft", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+
+    await deliver({ text: "Part 1" });
+    await deliver({ text: "Part 1" }, { kind: "final", final: true });
+
+    expect(fake.edits.map((e) => e.text)).toEqual(["Part 1"]);
+    expect(fake.sends.map((s) => s.text)).toEqual(["Part 1"]);
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-1" }]);
+  });
+
+  it("chunked long answer: sends all chunks as new messages first, then retires draft; chunk-0 failure falls back", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      charLimit: 10,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+
+    await deliver({ text: "1234567890abcdefghij" }, { kind: "final", final: true });
+    expect(fake.sends.map((s) => s.text)).toEqual(["1234567890", "abcdefghij"]);
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-1" }]);
+    expect(fake.edits).toHaveLength(0);
+
+    const failFirst = makeFakeClient({ dmChatId: "chat-u1" });
+    let calls = 0;
+    const baseSend = failFirst.sendMessage;
+    failFirst.sendMessage = vi.fn(async (o) => {
+      calls++;
+      if (calls === 1) throw new Error("first chunk failed");
+      return await baseSend(o);
+    });
+    const d2 = createLiveEditDeliver({
+      client: failFirst,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      charLimit: 10,
+      initialDraft: { messageId: "ph-2", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      finalDelivery: "new",
+    });
+    await d2({ text: "1234567890abcdefghij" }, { kind: "final", final: true });
+    expect(failFirst.deletes).toHaveLength(0);
+    expect(failFirst.edits.map((e) => e.text)).toEqual(["1234567890"]);
+    expect(failFirst.sends.map((s) => s.text)).toEqual(["abcdefghij"]);
+  });
+
+  it("media and card replies keep caption on upload, send first, and retire draft instead of duplicating text", async () => {
+    const mediaFake = makeFakeClient({ dmChatId: "chat-u1" });
+    const mediaDeliver = createLiveEditDeliver({
+      client: mediaFake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      mediaReadFile: async () => Buffer.from("hello"),
+      finalDelivery: "new",
+    });
+    await mediaDeliver({ text: "Here is the file", mediaUrl: "/tmp/doc.txt" }, { kind: "final", final: true });
+    expect(mediaFake.mediaSends).toHaveLength(1);
+    expect(mediaFake.mediaSends[0].text).toBe("Here is the file");
+    expect(mediaFake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-1" }]);
+    expect(mediaFake.edits).toHaveLength(0);
+
+    const cardFake = makeFakeClient({ dmChatId: "chat-u1" });
+    const cardDeliver = createLiveEditDeliver({
+      client: cardFake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-2", chatId: "chat-u1", text: "💭 …" },
+      finalDelivery: "new",
+    });
+    await cardDeliver(
+      {
+        text: "Pick an option",
+        channelData: { cliqCard: { buttons: [{ label: "A", action: "a" }] } },
+      },
+      { kind: "final", final: true },
+    );
+    expect(cardFake.cardSends).toHaveLength(1);
+    expect(cardFake.cardSends[0].text).toBe("Pick an option");
+    expect(cardFake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-2" }]);
+    expect(cardFake.edits).toHaveLength(0);
+  });
+
+  it("leaves silent NO_REPLY cleanup and failureNotice edits untouched", async () => {
+    const silentFake = makeFakeClient({ dmChatId: "chat-u1", deleteFails: true });
+    const silentDeliver = createLiveEditDeliver({
+      client: silentFake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      finalDelivery: "new",
+    });
+    await silentDeliver({ text: "Working" }, { progress: true, rendered: true });
+    await deleteLiveEditProgressDraft(silentDeliver);
+    expect(silentFake.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
+    expect(silentFake.edits.at(-1)).toMatchObject({ messageId: "m1", text: " " });
+
+    const failFake = makeFakeClient({ dmChatId: "chat-u1" });
+    const failDeliver = createLiveEditDeliver({
+      client: failFake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      finalDelivery: "new",
+    });
+    await failDeliver({ text: "⚠️ Couldn't process that message." }, { failureNotice: true });
+    expect(failFake.sends).toHaveLength(0);
+    expect(failFake.deletes).toHaveLength(0);
+    expect(failFake.edits).toEqual([
+      { chatId: "chat-u1", messageId: "ph-1", text: "⚠️ Couldn't process that message." },
+    ]);
+  });
+});

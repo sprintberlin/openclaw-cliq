@@ -163,6 +163,18 @@ export function normalizeCliqAckPolicy(value: unknown): {
  */
 export const DEFAULT_CLIQ_STREAMING_MODE: CliqStreamingMode = "partial";
 
+/**
+ * How a visible final answer replaces an active progress or placeholder draft
+ * (issue #400). `"edit"` (default) edits the final answer into the draft in
+ * place. `"new"` sends the final answer as a fresh message first (so Cliq
+ * notifies and scrolls) and then retires the draft (delete first, else edit
+ * into a short quiet closing line).
+ */
+export type CliqStreamingFinalDelivery = "edit" | "new";
+
+/** Default final-delivery strategy when `streaming.finalDelivery` is unset. */
+export const DEFAULT_CLIQ_STREAMING_FINAL_DELIVERY: CliqStreamingFinalDelivery = "edit";
+
 
 /** REST API generation used for outbound calls that have a v3 equivalent. */
 export type CliqApiVersion = "v2" | "v3";
@@ -475,12 +487,17 @@ export interface CliqChannelConfig {
    * - `minEditIntervalMs` (optional) is the minimum wall-clock distance
    *   between two in-place preview edits of the same draft. Intermediate
    *   blocks inside the window are coalesced. Defaults to 1000 ms.
+   * - `finalDelivery` (optional) selects how a visible final answer replaces
+   *   an active progress or placeholder draft: `"edit"` (default, edit in
+   *   place) or `"new"` (send final as a new message first so Cliq notifies
+   *   and scrolls, then retire the draft).
    */
   streaming?: {
     mode?: "off" | "partial" | "block" | "progress";
     preview?: "on" | "off";
     progress?: CliqStreamingProgressConfig;
     minEditIntervalMs?: number;
+    finalDelivery?: CliqStreamingFinalDelivery;
   };
   /**
    * Optional user-context OAuth **refresh token** obtained once via the
@@ -781,11 +798,13 @@ export const MAX_CLIQ_THINKING_ANIMATE_DURATION_MS = 60_000;
  *  3. When neither is set, `DEFAULT_CLIQ_STREAMING_MODE` (`"partial"`) applies.
  *  4. `progress` is parsed via Core's `resolveChannelProgressDraftConfig`.
  *  5. `minEditIntervalMs` defaults to 1000 ms.
+ *  6. `finalDelivery` defaults to `"edit"`.
  */
 export function resolveCliqStreamingConfig(raw: unknown): {
   mode: CliqStreamingMode;
   progress: CliqStreamingProgressConfig;
   minEditIntervalMs: number;
+  finalDelivery: CliqStreamingFinalDelivery;
 } {
   const section = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
   const legacyPreview = typeof section?.preview === "string" ? section.preview.trim().toLowerCase() : undefined;
@@ -804,7 +823,14 @@ export function resolveCliqStreamingConfig(raw: unknown): {
       ? Math.floor(minEditRaw)
       : DEFAULT_CLIQ_STREAMING_MIN_EDIT_INTERVAL_MS;
 
-  return { mode, progress, minEditIntervalMs };
+  const finalDeliveryRaw =
+    typeof section?.finalDelivery === "string"
+      ? section.finalDelivery.trim().toLowerCase()
+      : undefined;
+  const finalDelivery: CliqStreamingFinalDelivery =
+    finalDeliveryRaw === "new" ? "new" : DEFAULT_CLIQ_STREAMING_FINAL_DELIVERY;
+
+  return { mode, progress, minEditIntervalMs, finalDelivery };
 }
 
 /**
@@ -920,6 +946,7 @@ export interface ResolvedCliqAccount {
   streaming: {
     mode: CliqStreamingMode;
     progress: CliqStreamingProgressConfig;
+    finalDelivery?: CliqStreamingFinalDelivery;
   };
   /**
    * Minimum wall-clock distance between two in-place preview edits of the
@@ -1082,6 +1109,7 @@ export function resolveCliqConfig(
     streaming: {
       mode: streamingResolved.mode,
       progress: streamingResolved.progress,
+      finalDelivery: streamingResolved.finalDelivery,
     },
     streamingMinEditIntervalMs,
     refreshToken: refreshToken || undefined,

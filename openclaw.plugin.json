@@ -572,6 +572,14 @@
             "type": "integer",
             "minimum": 0,
             "default": 1000
+          },
+          "finalDelivery": {
+            "type": "string",
+            "enum": [
+              "edit",
+              "new"
+            ],
+            "default": "edit"
           }
         }
       },
@@ -1351,6 +1359,14 @@
                   "type": "integer",
                   "minimum": 0,
                   "default": 1000
+                },
+                "finalDelivery": {
+                  "type": "string",
+                  "enum": [
+                    "edit",
+                    "new"
+                  ],
+                  "default": "edit"
                 }
               }
             },
@@ -2190,6 +2206,14 @@
                 "type": "integer",
                 "minimum": 0,
                 "default": 1000
+              },
+              "finalDelivery": {
+                "type": "string",
+                "enum": [
+                  "edit",
+                  "new"
+                ],
+                "default": "edit"
               }
             }
           },
@@ -2969,6 +2993,14 @@
                       "type": "integer",
                       "minimum": 0,
                       "default": 1000
+                    },
+                    "finalDelivery": {
+                      "type": "string",
+                      "enum": [
+                        "edit",
+                        "new"
+                      ],
+                      "default": "edit"
                     }
                   }
                 },
@@ -3332,7 +3364,7 @@
           "label": "Per-group config (keyed by channel unique name)"
         },
         "streaming": {
-          "label": "Live-edit mode (progress: one Core work-event draft, no answer-preview dependency; partial: answer previews only when the model emits them; block: Core block semantics, not token streaming; off: final-only delivery; explicit mode wins over legacy preview)",
+          "label": "Live-edit mode (progress: one Core work-event draft, no answer-preview dependency; partial: answer previews only when the model emits them; block: Core block semantics, not token streaming; off: final-only delivery; explicit mode wins over legacy preview; finalDelivery: edit in place by default, or new to notify/scroll and retire the draft)",
           "options": [
             "off",
             "partial",

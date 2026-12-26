@@ -104,6 +104,12 @@ async function cleanupDeleteMessage(
  * carries the real content right below).
  */
 const CLIQ_CARD_PLACEHOLDER_FINAL = " ";
+/**
+ * Short, quiet non-whitespace closing line used when `streaming.finalDelivery`
+ * is `"new"` and deleting the retired draft fails or is unsupported (issue
+ * #400). Non-whitespace avoids Cliq rejecting a blank edit as HTTP 400.
+ */
+const CLIQ_FINAL_NEW_RETIRED_DRAFT_TEXT = "✓";
 
 export interface LiveEditDeliverOptions {
   client: Pick<
@@ -157,6 +163,13 @@ export interface LiveEditDeliverOptions {
   minEditIntervalMs?: number;
   /** Clock source (tests inject a deterministic one). */
   now?: () => number;
+  /**
+   * How a visible final answer replaces an active progress or placeholder draft
+   * (issue #400). `"edit"` (default) edits the draft in place. `"new"` sends
+   * the final answer as a new message first (so Cliq notifies and scrolls),
+   * then retires the draft (delete first, else edit to a quiet closing line).
+   */
+  finalDelivery?: "edit" | "new";
   /** Sleep used for throttling + rate-limit backoff (tests inject their own). */
   sleep?: (ms: number) => Promise<void>;
   /**
@@ -182,6 +195,12 @@ export interface LiveEditDeliverInfo {
   progress?: boolean;
   flush?: boolean;
   rendered?: boolean;
+  /**
+   * True for failure-notice edits routed through `deliver` by
+   * `cleanupStrayPlaceholder`. Keeps edit-in-place behavior even when
+   * `finalDelivery` is `"new"` (issue #400).
+   */
+  failureNotice?: boolean;
 }
 
 export interface LiveEditDeliverStats {
@@ -263,6 +282,7 @@ export function createLiveEditDeliver(
     ? opts.inboundGroupChatId?.trim()
     : undefined;
   const minEditIntervalMs = Math.max(0, opts.minEditIntervalMs ?? 0);
+  const finalDeliveryNew = opts.finalDelivery === "new";
   const now = opts.now ?? (() => Date.now());
   const signal = opts.signal;
   const waitMsWithAbort = async (
@@ -405,9 +425,9 @@ export function createLiveEditDeliver(
     (fn as unknown as { __placeholderConsumed: () => boolean }).__placeholderConsumed =
       () => placeholderConsumed;
     (fn as unknown as { __clearProgress: () => Promise<void> }).__clearProgress =
-      clearProgressDraft;
+      () => clearProgressDraft();
     (fn as unknown as { __deleteProgress: () => Promise<void> }).__deleteProgress =
-      deleteProgressDraft;
+      () => deleteProgressDraft();
     (fn as unknown as { __progressActive: () => boolean }).__progressActive =
       () => progressDraftActive || progressDraftStale;
     return fn;
@@ -464,31 +484,40 @@ export function createLiveEditDeliver(
     return /[\uD800-\uDBFF]$/.test(first) ? first.slice(0, -1) : first;
   };
 
-  const clearProgressDraft = async (): Promise<void> => {
-    if (!progressDraftActive && !progressDraftStale) return;
+  const clearProgressDraft = async (
+    text: string = CLIQ_CARD_PLACEHOLDER_FINAL,
+    clearOpts?: { anyDraft?: boolean; skipDeleteFallback?: boolean; label?: string },
+  ): Promise<void> => {
+    if (!clearOpts?.anyDraft && !progressDraftActive && !progressDraftStale) return;
+    if (clearOpts?.anyDraft && !draftMessageId) return;
     if (signal?.aborted) return;
     placeholderConsumed = true;
-    const outcome = await editDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
+    const label = clearOpts?.label ?? "progress draft";
+    const outcome = await editDraft(text, {
       final: true,
       allowShrink: true,
     });
     if (!outcome.ok && outcome.reason === "aborted") return;
     if (outcome.ok) {
-      accumulated = "";
-      latestSnapshot = "";
-      pendingDraftText = undefined;
-      pendingDraftIsFinal = false;
-      progressDraftActive = false;
-      progressDraftStale = false;
+      if (clearOpts?.anyDraft) {
+        sealDraft();
+      } else {
+        accumulated = "";
+        latestSnapshot = "";
+        pendingDraftText = undefined;
+        pendingDraftIsFinal = false;
+        progressDraftActive = false;
+        progressDraftStale = false;
+      }
       return;
     }
-    const deleted = await safeDeleteDraft();
+    const deleted = clearOpts?.skipDeleteFallback ? false : await safeDeleteDraft();
     if (!deleted) {
       const editDetail = outcome.error
         ? formatCleanupEditErrorForLog(outcome.error)
         : outcome.reason;
       opts.logger?.warn?.(
-        `[cliq] progress draft unretired: target=${targetKind} messageId=${draftMessageId ?? "unknown"} delete=failed edit=${editDetail}`,
+        `[cliq] ${label} unretired: target=${targetKind} messageId=${draftMessageId ?? "unknown"} delete=failed edit=${editDetail}`,
       );
     }
     sealDraft();
@@ -497,34 +526,111 @@ export function createLiveEditDeliver(
   /**
    * Retire an active progress draft when a turn ends in benign silence
    * (e.g. an unmentioned always-on `NO_REPLY` after work already started,
-   * issue #382). Attempts delete first (via `deletePlaceholderCleanup`, so
-   * #352's per-chat refusal cache is honored) to leave zero stray messages;
-   * falls back to editing to {@link CLIQ_CARD_PLACEHOLDER_FINAL} when delete
-   * is unsupported or refused.
+   * issue #382), or retire any active draft after sending the final answer as
+   * a new message (issue #400). Attempts delete first (via
+   * `deletePlaceholderCleanup`, so #352's per-chat refusal cache is honored)
+   * to leave zero stray messages; falls back to {@link clearProgressDraft}
+   * with `fallbackText` when delete is unsupported or refused.
    */
-  const deleteProgressDraft = async (): Promise<void> => {
-    if (!progressDraftActive && !progressDraftStale) return;
+  const deleteProgressDraft = async (
+    fallbackText: string = CLIQ_CARD_PLACEHOLDER_FINAL,
+    retireOpts?: { anyDraft?: boolean; allowEditFallback?: boolean; label?: string },
+  ): Promise<void> => {
+    if (!retireOpts?.anyDraft && !progressDraftActive && !progressDraftStale) return;
+    if (retireOpts?.anyDraft && !draftMessageId) return;
     if (signal?.aborted) return;
     placeholderConsumed = true;
+    const label = retireOpts?.label ?? "progress draft";
     const deleted = await safeDeleteDraft();
     if (deleted) {
       sealDraft();
       return;
     }
-    const outcome = await editDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
-      final: true,
-      allowShrink: true,
-    });
-    if (!outcome.ok && outcome.reason === "aborted") return;
-    if (!outcome.ok) {
-      const editDetail = outcome.error
-        ? formatCleanupEditErrorForLog(outcome.error)
-        : outcome.reason;
+    if (retireOpts?.allowEditFallback === false) {
       opts.logger?.warn?.(
-        `[cliq] progress draft unretired: target=${targetKind} messageId=${draftMessageId ?? "unknown"} delete=failed edit=${editDetail}`,
+        `[cliq] ${label} unretired: target=${targetKind} messageId=${draftMessageId ?? "unknown"} delete=failed edit=skipped_uneditable`,
       );
+      sealDraft();
+      return;
     }
-    sealDraft();
+    await clearProgressDraft(fallbackText, {
+      anyDraft: retireOpts?.anyDraft,
+      skipDeleteFallback: true,
+      label,
+    });
+  };
+
+  /**
+   * Retire the active draft after a visible final answer was already sent as
+   * a new message (`streaming.finalDelivery: "new"`, issue #400).
+   */
+  const retireDraftAfterNewSend = async (): Promise<void> => {
+    if (!draftMessageId) return;
+    const isProgressDraft = progressDraftActive || progressDraftStale;
+    await deleteProgressDraft(CLIQ_FINAL_NEW_RETIRED_DRAFT_TEXT, {
+      anyDraft: true,
+      allowEditFallback: opts.initialDraftEditable !== false,
+      label: isProgressDraft ? "progress draft" : "thinking placeholder",
+    });
+  };
+
+  /**
+   * Deliver a visible final reply as a new message FIRST, then retire the
+   * active draft (`streaming.finalDelivery: "new"`, issue #400). If sending
+   * the first chunk fails, the draft is kept (never deleted) and we fall back
+   * to editing it in place so the answer is not lost.
+   */
+  const sendFinalAsNewOrFallback = async (
+    chunks: string[],
+    fallbackOpts: { canEditFallback: boolean; allowShrink: boolean },
+  ): Promise<void> => {
+    const firstChunk = chunks[0];
+    if (!firstChunk) return;
+    placeholderConsumed = true;
+    try {
+      await client.sendMessage({ to, text: firstChunk, isDm });
+      stats.sends++;
+    } catch (sendErr) {
+      if (fallbackOpts.canEditFallback && draftMessageId) {
+        const chatId = await resolveDraftChatId();
+        const edited = chatId
+          ? await editDraft(firstChunk, {
+              final: true,
+              allowShrink: fallbackOpts.allowShrink,
+            })
+          : { ok: false as const, reason: "chat_id_unavailable" as const };
+        if (edited.ok) {
+          opts.logger?.warn?.(
+            `[cliq] final new-message send failed; fell back to draft edit: target=${targetKind} ${formatCliqErrorCauseForLog(sendErr)}`,
+          );
+          for (let i = 1; i < chunks.length; i++) {
+            await client.sendMessage({ to, text: chunks[i], isDm });
+            stats.sends++;
+          }
+          sealDraft();
+          return;
+        }
+        if (edited.reason === "aborted") return;
+        stats.editFailures++;
+      }
+      throw sendErr;
+    }
+
+    let overflowErr: unknown;
+    let hasOverflowErr = false;
+    for (let i = 1; i < chunks.length; i++) {
+      try {
+        await client.sendMessage({ to, text: chunks[i], isDm });
+        stats.sends++;
+      } catch (err) {
+        overflowErr = err;
+        hasOverflowErr = true;
+        break;
+      }
+    }
+
+    await retireDraftAfterNewSend();
+    if (hasOverflowErr) throw overflowErr;
   };
 
   /** Send a fresh message and make it the current draft. */
@@ -820,6 +926,7 @@ export function createLiveEditDeliver(
     // 32-character text). In that case the draft carries the text and the
     // file is posted without a caption.
     const draftCarriesText =
+      !finalDeliveryNew &&
       Boolean(
         (opts.initialDraft || progressDraftActive || progressDraftStale) &&
           draftMessageId &&
@@ -856,8 +963,12 @@ export function createLiveEditDeliver(
     // Reconcile the placeholder/draft: a media post is always a NEW message,
     // so the draft must not linger as `💭 …` nor trip the stray-placeholder
     // failure notice (issue #240 covers the same contract for tool sends).
-    if ((opts.initialDraft || progressDraftActive || progressDraftStale) && draftMessageId) {
+    if ((opts.initialDraft || progressDraftActive || progressDraftStale || finalDeliveryNew) && draftMessageId) {
       placeholderConsumed = true;
+      if (finalDeliveryNew) {
+        await retireDraftAfterNewSend();
+        return true;
+      }
       const chatId = await resolveDraftChatId();
       if (chatId && opts.initialDraftEditable !== false) {
         const finalText = caption ?? CLIQ_CARD_PLACEHOLDER_FINAL;
@@ -921,8 +1032,12 @@ export function createLiveEditDeliver(
     // Reconcile the placeholder (if any): edit it to the card's body text or
     // a minimal marker so it doesn't linger as `💭 …` nor trigger the
     // stray-placeholder → failure-notice cleanup.
-    if ((opts.initialDraft || progressDraftActive || progressDraftStale) && draftMessageId) {
+    if ((opts.initialDraft || progressDraftActive || progressDraftStale || finalDeliveryNew) && draftMessageId) {
       placeholderConsumed = true;
+      if (finalDeliveryNew) {
+        await retireDraftAfterNewSend();
+        return true;
+      }
       const chatId = await resolveDraftChatId();
       if (chatId && opts.initialDraftEditable !== false) {
         const finalText = firstText ?? CLIQ_CARD_PLACEHOLDER_FINAL;
@@ -951,7 +1066,7 @@ export function createLiveEditDeliver(
     // into the final reply instead of sending a new message (no stray
     // placeholder); subsequent delivers (rare in legacy mode) send fresh.
     let firstDeliverDone = false;
-    return attach(async (payload) => {
+    return attach(async (payload, info) => {
       if (signal?.aborted) return;
       // A card reply (channelData.cliqCard) bypasses the text path — Cliq
       // cards carry buttons and must be sent via sendCard, not edited in
@@ -970,6 +1085,13 @@ export function createLiveEditDeliver(
       if (opts.initialDraft && draftMessageId && !firstDeliverDone) {
         firstDeliverDone = true;
         placeholderConsumed = true;
+        if (finalDeliveryNew && !info?.failureNotice) {
+          await sendFinalAsNewOrFallback(chunks, {
+            canEditFallback: opts.initialDraftEditable !== false,
+            allowShrink: false,
+          });
+          return;
+        }
         if (opts.initialDraftEditable === false) {
           await safeDeleteDraft();
           await runFallback("draft_uneditable", undefined, async () => {
@@ -1025,6 +1147,12 @@ export function createLiveEditDeliver(
     const isFinalBlock = info?.final === true || info?.kind === "final";
     const isSnapshot = info?.snapshot === true;
     const isProgress = info?.progress === true;
+    const shouldDeliverFinalAsNew =
+      finalDeliveryNew &&
+      !isProgress &&
+      !isSnapshot &&
+      info?.failureNotice !== true &&
+      isFinalBlock;
     if (
       opts.uneditableGroupPlaceholderSent &&
       !isProgress &&
@@ -1051,6 +1179,14 @@ export function createLiveEditDeliver(
     if (!text) return;
 
     if (!isProgress && opts.initialDraftEditable === false && draftMessageId) {
+      if (shouldDeliverFinalAsNew) {
+        const chunks = chunkMessage(markdownToCliq(text), limit);
+        await sendFinalAsNewOrFallback(chunks, {
+          canEditFallback: false,
+          allowShrink: false,
+        });
+        return;
+      }
       placeholderConsumed = true;
       await safeDeleteDraft();
       await runFallback("draft_uneditable", undefined, async () => {
@@ -1154,7 +1290,7 @@ export function createLiveEditDeliver(
         return;
       }
       latestSnapshot = text;
-    } else if (accumulated) {
+    } else if (accumulated && !(shouldDeliverFinalAsNew && draftMessageId)) {
       const lastBlock = accumulated.includes("\n\n")
         ? accumulated.slice(accumulated.lastIndexOf("\n\n") + 2)
         : accumulated;
@@ -1170,7 +1306,10 @@ export function createLiveEditDeliver(
       return;
     }
 
-    const base = hadProgressDraft ? "" : (accumulated || latestSnapshot);
+    const base =
+      hadProgressDraft || (shouldDeliverFinalAsNew && draftMessageId && !accumulated)
+        ? ""
+        : (accumulated || latestSnapshot);
     const candidate = isSnapshot
       ? text
       : hadProgressDraft
@@ -1182,12 +1321,28 @@ export function createLiveEditDeliver(
             : base
               ? `${base}\n\n${text}`
               : text;
-    if (!isSnapshot && !hadProgressDraft && base && candidate === base && text.length < base.length) {
+    if (
+      !isSnapshot &&
+      !hadProgressDraft &&
+      !(shouldDeliverFinalAsNew && draftMessageId) &&
+      base &&
+      candidate === base &&
+      text.length < base.length
+    ) {
       stats.skippedUnchanged++;
       return;
     }
     const richCandidate = markdownToCliq(candidate);
     if (isSnapshot && richCandidate.length > limit) return;
+
+    if (shouldDeliverFinalAsNew && draftMessageId) {
+      const chunks = chunkMessage(richCandidate, limit);
+      await sendFinalAsNewOrFallback(chunks, {
+        canEditFallback: opts.initialDraftEditable !== false,
+        allowShrink: allowShrink || (!accumulated && Boolean(latestSnapshot)),
+      });
+      return;
+    }
 
     if (richCandidate.length > limit) {
       // Accumulated text would overflow the current draft's cap.
