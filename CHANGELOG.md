@@ -13,6 +13,9 @@ publish workflow extracts the matching section as the release notes (see
 
 ### Added
 
+- **Cliq-only `channels.cliq.ackReactionScope` override for the automatic ack reaction (#409).**
+  - Optional enum (`all` | `direct` | `group-all` | `group-mentions` | `off` | `none`; declared in all four manifest schema blocks, also per account). When set it replaces `messages.ackReactionScope` for Cliq turns only; when unset the global scope applies unchanged, so other channels are unaffected. Invalid values fall back to the global scope. Lets DMs get the `👀` reaction (and skip the `💭` placeholder) while the global scope stays e.g. `group-all`. No new OAuth scope.
+
 - **Distinct add-only ack reaction (`channels.cliq.ackReactionActiveTurn`) when a DM arrives during an active turn (#407).**
   - Added `channels.cliq.ackReactionActiveTurn` (unicode or Zomoji shortcode, default `"⏳"`; declared in all four manifest schema blocks without a manifest `default`). When a DM arrives while another DM turn is already active on the same `(accountId, sessionKey, target)` lane (`hadActiveTurn`) and an ack reaction would otherwise be attempted, the plugin posts `ackReactionActiveTurn` instead of `ackReaction` (default `"👀"`). Setting `ackReactionActiveTurn: ""` disables only the overlapping-turn reaction while leaving fresh-turn acks unchanged; setting `ackReaction: ""` disables both.
   - Preserves all existing ack gates (native message id including the guarded `chat.history.id` lookup, `refreshToken`, `messages.ackReactionScope`, abort, redelivery, catch-up). Add-only: never calls `removeMessageReaction` and never rotates reactions on the first message. Failed or skipped overlapping-turn reactions never fail the turn and never post a second thinking placeholder.

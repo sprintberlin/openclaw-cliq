@@ -606,6 +606,18 @@
         "type": "string",
         "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
       },
+      "ackReactionScope": {
+        "type": "string",
+        "enum": [
+          "all",
+          "direct",
+          "group-all",
+          "group-mentions",
+          "off",
+          "none"
+        ],
+        "description": "Cliq-specific override of the global messages.ackReactionScope for the automatic ack reaction (all | direct | group-all | group-mentions | off | none). When unset, the global messages.ackReactionScope applies (and, when that is unset too, DMs and directed channel turns). Lets DMs get the ack reaction without changing the scope other channels use."
+      },
       "debugCapturePayloads": {
         "type": "object",
         "additionalProperties": false,
@@ -1396,6 +1408,18 @@
             "ackReactionActiveTurn": {
               "type": "string",
               "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+            },
+            "ackReactionScope": {
+              "type": "string",
+              "enum": [
+                "all",
+                "direct",
+                "group-all",
+                "group-mentions",
+                "off",
+                "none"
+              ],
+              "description": "Cliq-specific override of the global messages.ackReactionScope for the automatic ack reaction (all | direct | group-all | group-mentions | off | none). When unset, the global messages.ackReactionScope applies (and, when that is unset too, DMs and directed channel turns). Lets DMs get the ack reaction without changing the scope other channels use."
             },
             "debugCapturePayloads": {
               "type": "object",
@@ -2248,6 +2272,18 @@
             "type": "string",
             "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
           },
+          "ackReactionScope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "direct",
+              "group-all",
+              "group-mentions",
+              "off",
+              "none"
+            ],
+            "description": "Cliq-specific override of the global messages.ackReactionScope for the automatic ack reaction (all | direct | group-all | group-mentions | off | none). When unset, the global messages.ackReactionScope applies (and, when that is unset too, DMs and directed channel turns). Lets DMs get the ack reaction without changing the scope other channels use."
+          },
           "debugCapturePayloads": {
             "type": "object",
             "additionalProperties": false,
@@ -3038,6 +3074,18 @@
                 "ackReactionActiveTurn": {
                   "type": "string",
                   "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+                },
+                "ackReactionScope": {
+                  "type": "string",
+                  "enum": [
+                    "all",
+                    "direct",
+                    "group-all",
+                    "group-mentions",
+                    "off",
+                    "none"
+                  ],
+                  "description": "Cliq-specific override of the global messages.ackReactionScope for the automatic ack reaction (all | direct | group-all | group-mentions | off | none). When unset, the global messages.ackReactionScope applies (and, when that is unset too, DMs and directed channel turns). Lets DMs get the ack reaction without changing the scope other channels use."
                 },
                 "debugCapturePayloads": {
                   "type": "object",

@@ -55,6 +55,27 @@ describe("validateGeneratedCliqConfig (issue #95)", () => {
     expect(unknown.valid).toBe(false);
   });
 
+  it("accepts ackReactionScope enum values (root and per account) and rejects unknown ones", async () => {
+    const ok = await validateGeneratedCliqConfig({
+      ...BASE,
+      clientSecret: ENV_REF,
+      webhookSecret: "wh",
+      ackReactionScope: "all",
+      accounts: { alpha: { ...BASE, clientSecret: ENV_REF, ackReactionScope: "direct" } },
+    });
+    expect(ok.issues).toEqual([]);
+    expect(ok.valid).toBe(true);
+
+    const bad = await validateGeneratedCliqConfig({
+      ...BASE,
+      clientSecret: ENV_REF,
+      webhookSecret: "wh",
+      ackReactionScope: "everything",
+    });
+    expect(bad.valid).toBe(false);
+    expect(bad.issues.join(" ")).toMatch(/ackReactionScope/);
+  });
+
   it("accepts a canonical structured SecretRef", async () => {
     const result = await validateGeneratedCliqConfig({
       ...BASE,

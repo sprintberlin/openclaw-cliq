@@ -11,6 +11,7 @@ import {
   type ParsedCliqInbound,
 } from "./inbound.js";
 import {
+  normalizeCliqAckReactionScope,
   resolveCliqConfig,
   DEFAULT_CLIQ_ACK_REACTION,
   DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN,
@@ -317,6 +318,18 @@ describe("ackReaction config and scope gating (#390)", () => {
     expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReactionActiveTurn: "  🔁  " } } } as unknown as OpenClawConfig).ackReactionActiveTurn).toBe("🔁");
   });
 
+  it("resolves channels.cliq.ackReactionScope as a Cliq-only override of messages.ackReactionScope", () => {
+    const base = { clientId: "id", clientSecret: "sec", botId: "bot" };
+    // Unset -> undefined, so the global scope keeps applying (no Telegram/other-channel impact).
+    expect(resolveCliqConfig({ channels: { cliq: base } } as unknown as OpenClawConfig).ackReactionScope).toBeUndefined();
+    expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReactionScope: "direct" } } } as unknown as OpenClawConfig).ackReactionScope).toBe("direct");
+    expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReactionScope: " All " } } } as unknown as OpenClawConfig).ackReactionScope).toBe("all");
+    // Invalid value falls back to inheriting the global scope instead of throwing.
+    expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReactionScope: "everything" } } } as unknown as OpenClawConfig).ackReactionScope).toBeUndefined();
+    expect(normalizeCliqAckReactionScope("off")).toBe("off");
+    expect(normalizeCliqAckReactionScope(42)).toBeUndefined();
+  });
+
   it("honors messages.ackReactionScope", () => {
     expect(shouldSendCliqAckReaction({ scope: "all", isDirect: false, isGroup: true, effectiveWasMentioned: false, isReplyToBot: false })).toBe(true);
     expect(shouldSendCliqAckReaction({ scope: "direct", isDirect: true, isGroup: false, effectiveWasMentioned: true, isReplyToBot: false })).toBe(true);
@@ -391,6 +404,43 @@ describe("dispatchCliqInbound ack reaction + placeholder suppression (#390)", ()
       emoji: "👀",
     });
     expect(client.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("lets channels.cliq.ackReactionScope override the global scope for Cliq only (DM ack despite messages.ackReactionScope=group-all)", async () => {
+    const addReaction = vi.fn(async () => true);
+    const client = makeClient(addReaction);
+    const cfg = {
+      channels: { cliq: { clientId: "id", clientSecret: "sec", botId: "bot", refreshToken: "rt", ackReactionScope: "all" } },
+      messages: { ackReactionScope: "group-all" },
+    } as unknown as OpenClawConfig;
+    const account = resolveCliqConfig(cfg);
+    await dispatchCliqInbound({
+      runtime: makeRuntime(),
+      cfg,
+      account,
+      parsed: makeParsed(),
+      client,
+    });
+    expect(account.ackReactionScope).toBe("all");
+    expect(addReaction).toHaveBeenCalledTimes(1);
+    expect(addReaction).toHaveBeenCalledWith({ chatId: "CT_dm_1", messageId: "native-msg-1", emoji: "👀" });
+    expect(client.sendMessage).not.toHaveBeenCalled();
+
+    // Sanity: the same DM stays gated when the override is removed (global scope wins).
+    const gatedAdd = vi.fn(async () => true);
+    const gatedClient = makeClient(gatedAdd);
+    const gatedCfg = {
+      channels: { cliq: { clientId: "id", clientSecret: "sec", botId: "bot", refreshToken: "rt" } },
+      messages: { ackReactionScope: "group-all" },
+    } as unknown as OpenClawConfig;
+    await dispatchCliqInbound({
+      runtime: makeRuntime(),
+      cfg: gatedCfg,
+      account: resolveCliqConfig(gatedCfg),
+      parsed: makeParsed({ messageId: "native-msg-gated", nativeMessageId: "native-msg-gated" }),
+      client: gatedClient,
+    });
+    expect(gatedAdd).not.toHaveBeenCalled();
   });
 
   it("falls back to thinking placeholder when ack reaction fails (false or throw) without failing turn", async () => {

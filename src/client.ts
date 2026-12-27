@@ -594,6 +594,11 @@ export interface CliqChannelConfig {
    */
   ackReaction?: string;
   /**
+   * Cliq-only override of the global `messages.ackReactionScope` for the ack
+   * reaction. Unset inherits the global scope.
+   */
+  ackReactionScope?: CliqAckReactionScope;
+  /**
    * Emoji (unicode or Zomoji shortcode) added as an add-only acknowledgement
    * reaction instead of {@link ackReaction} when a DM arrives while another
    * DM turn is already active on the same conversation lane (issue #407).
@@ -828,6 +833,33 @@ export type CliqThinkingConfig = {
 /** Default placeholder text posted when `thinking.mode === "placeholder"`. */
 /** Default instant-acknowledgement reaction emoji (issue #390). */
 export const DEFAULT_CLIQ_ACK_REACTION = "👀";
+
+/** Scope values accepted by `channels.cliq.ackReactionScope`. */
+export type CliqAckReactionScope =
+  | "all"
+  | "direct"
+  | "group-all"
+  | "group-mentions"
+  | "off"
+  | "none";
+
+const CLIQ_ACK_REACTION_SCOPES: readonly string[] = [
+  "all",
+  "direct",
+  "group-all",
+  "group-mentions",
+  "off",
+  "none",
+];
+
+/** Unknown values fall back to inheriting the global scope. */
+export function normalizeCliqAckReactionScope(
+  raw: unknown,
+): CliqAckReactionScope | undefined {
+  if (typeof raw !== "string") return undefined;
+  const v = raw.trim().toLowerCase();
+  return CLIQ_ACK_REACTION_SCOPES.includes(v) ? (v as CliqAckReactionScope) : undefined;
+}
 /** Default ack-reaction emoji for a DM arriving during an active turn (issue #407). */
 export const DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN = "⏳";
 export const DEFAULT_CLIQ_THINKING_TEXT = "💭 …";
@@ -1061,6 +1093,11 @@ export interface ResolvedCliqAccount {
    */
   ackReaction?: string;
   /**
+   * Resolved Cliq-only scope override (`channels.cliq.ackReactionScope`), or
+   * `undefined` to inherit the global `messages.ackReactionScope`.
+   */
+  ackReactionScope?: CliqAckReactionScope;
+  /**
    * Resolved ack-reaction emoji for overlapping DMs arriving during an active
    * turn (`channels.cliq.ackReactionActiveTurn`, issue #407). Defaults to
    * {@link DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN}; `""` disables only the
@@ -1211,6 +1248,7 @@ export function resolveCliqConfig(
       typeof section?.ackReaction === "string"
         ? section.ackReaction.trim()
         : DEFAULT_CLIQ_ACK_REACTION,
+    ackReactionScope: normalizeCliqAckReactionScope(section?.ackReactionScope),
     ackReactionActiveTurn:
       typeof section?.ackReactionActiveTurn === "string"
         ? section.ackReactionActiveTurn.trim()

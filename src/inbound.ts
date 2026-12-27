@@ -1640,8 +1640,10 @@ export async function deliverCliqQueuedFollowupBatch(
 
 /**
  * Decide whether to post an instant ack reaction for this inbound turn,
- * honoring `messages.ackReactionScope` (`all` | `direct` | `group-all` |
- * `group-mentions` | `off` | `none`). When unset, defaults to DMs and
+ * honoring the Cliq-only `channels.cliq.ackReactionScope` override when set,
+ * else the global `messages.ackReactionScope` (`all` | `direct` |
+ * `group-all` | `group-mentions` | `off` | `none`). When both are unset,
+ * defaults to DMs and
  * directed channel turns (mentions / replies to bot), plus unmentioned turns
  * where the placeholder itself was admitted.
  */
@@ -2278,7 +2280,8 @@ export async function dispatchCliqInbound(params: {
   const hasActiveDmTurn = activeConversationTurn?.hadActiveTurn ?? false;
   // Ack reaction (issues #390, #407): when a native Cliq message id, a usable
   // refresh token, and a non-empty `channels.cliq.ackReaction` are present,
-  // post one reaction to the user's message at turn start (honoring
+  // post one reaction to the user's message at turn start (honoring the
+  // Cliq-only `channels.cliq.ackReactionScope` override, else the global
   // `messages.ackReactionScope`). When another DM turn is already active on
   // the same conversation lane (`hasActiveDmTurn`), use
   // `channels.cliq.ackReactionActiveTurn` instead (add-only; empty string
@@ -2299,7 +2302,7 @@ export async function dispatchCliqInbound(params: {
       ? activeTurnAckReactionEmoji
       : ""
     : normalAckReactionEmoji;
-  const ackReactionScope = (
+  const globalAckReactionScope = (
     cfg as unknown as { messages?: { ackReactionScope?: unknown } }
   ).messages?.ackReactionScope;
   let ackReactionSent = false;
@@ -2312,7 +2315,9 @@ export async function dispatchCliqInbound(params: {
     hasRefreshToken: Boolean(account.refreshToken),
     canAddReaction: typeof client.addMessageReaction === "function",
     scopeAllowed: shouldSendCliqAckReaction({
-      scope: typeof ackReactionScope === "string" ? ackReactionScope : undefined,
+      scope: account.ackReactionScope ?? (
+        typeof globalAckReactionScope === "string" ? globalAckReactionScope : undefined
+      ),
       isDirect: !parsed.isGroup,
       isGroup: parsed.isGroup,
       effectiveWasMentioned: parsed.isGroup
