@@ -77,7 +77,10 @@ import {
   cliqAbortCtxFields,
 } from "./abort.js";
 import {
+  isCliqMediaPlaceholderText,
+  isCliqNameOnlyFilePlaceholder,
   prepareInboundMedia,
+  resolveCliqCaptionFromHistory,
   resolveInboundAttachmentFileIds,
   type CliqInboundAttachment,
   type CliqInboundMediaFacts,
@@ -264,6 +267,7 @@ export interface CliqWebhookPayload {
     | string
     | {
         text?: string;
+        comment?: string;
         id?: string;
         time?: string;
         type?: string;
@@ -286,6 +290,7 @@ export interface CliqWebhookPayload {
         file?: unknown;
       };
   text?: string;
+  comment?: string;
   /**
    * Message type fields the webhook may carry when Zoho delivers a Chat-API
    * record instead of a plain `message` string. The parser does NOT guess new
@@ -377,10 +382,12 @@ export interface CliqWebhookPayload {
    */
   operation?: string;
   data?: {
+    comment?: string;
     message?:
       | string
       | {
           text?: string;
+          comment?: string;
           id?: string;
           time?: string;
           type?: string;
@@ -589,6 +596,7 @@ interface ExtractedCliqMessage {
 
 const CLIQ_MESSAGE_OBJECT_KEYS = [
   "text",
+  "comment",
   "content",
   "attachments",
   "file",
@@ -642,13 +650,27 @@ function normalizeInboundRevision(value: unknown): string | undefined {
   return revision && revision.length <= 128 ? revision : undefined;
 }
 
+function readNonEmptyString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function readMessageComment(value: unknown): string {
+  const obj = parseJsonObjectIfString(value);
+  if (!obj) return "";
+  const content = parseJsonObjectIfString(obj.content);
+  return readNonEmptyString(content?.comment) || readNonEmptyString(obj.comment);
+}
+
 /**
  * Extract plaintext and identity from the only two evidence-backed payload
  * shapes: a bot handler's string `message`, or an object-form message record.
  * Rich markup itself is preserved as text; no HTML/markdown conversion is
  * attempted because the supplied `rte` shape has no stable webhook contract.
  */
-function extractMessageText(payload: CliqWebhookPayload): ExtractedCliqMessage {
+function extractMessageText(
+  payload: CliqWebhookPayload,
+  messageDetailsObj?: Record<string, unknown>,
+): ExtractedCliqMessage {
   let text = "";
   let messageId = "";
   let time = "";
@@ -659,37 +681,49 @@ function extractMessageText(payload: CliqWebhookPayload): ExtractedCliqMessage {
     payload.is_edited === true ||
     payload.edited === true ||
     payload.isEdited === true;
+  const messageObject =
+    payload.message && typeof payload.message === "object" && !Array.isArray(payload.message)
+      ? payload.message
+      : undefined;
   if (typeof payload.message === "string") {
     text = payload.message.trim();
-  } else if (payload.message && typeof payload.message === "object") {
-    text = payload.message.text?.trim() ?? "";
-    messageId = payload.message.id ?? "";
-    time = payload.message.time ?? "";
-    type = normalizeInboundLabel(payload.message.message_type ?? payload.message.type) ?? type;
-    richText = richText || Boolean(payload.message.rte);
-    revision = normalizeInboundRevision(payload.message.revision) ?? revision;
+  } else if (messageObject) {
+    text = messageObject.text?.trim() ?? "";
+    messageId = messageObject.id ?? "";
+    time = messageObject.time ?? "";
+    type = normalizeInboundLabel(messageObject.message_type ?? messageObject.type) ?? type;
+    richText = richText || Boolean(messageObject.rte);
+    revision = normalizeInboundRevision(messageObject.revision) ?? revision;
     isEdited =
       isEdited ||
-      payload.message.is_edited === true ||
-      payload.message.edited === true ||
-      payload.message.isEdited === true;
+      messageObject.is_edited === true ||
+      messageObject.edited === true ||
+      messageObject.isEdited === true;
   }
-  const messageContent =
-    payload.message && typeof payload.message === "object" &&
-    payload.message.content && typeof payload.message.content === "object"
-      ? payload.message.content
-      : undefined;
+  const messageContent = messageObject ? parseJsonObjectIfString(messageObject.content) : undefined;
   if (!text && payload.text) text = payload.text.trim();
   if (!text && typeof payload.description === "string") text = payload.description.trim();
-  const content = payload.content && typeof payload.content === "object"
-    ? payload.content
-    : messageContent;
-  if (!text) text = content?.text?.trim() ?? content?.description?.trim() ?? "";
-  // A file share may carry the caption in `content.comment` rather than the
-  // message text; surface it so the agent sees what the user said alongside
-  // the attachment.
-  if (!text && content?.comment) {
-    text = content.comment.trim();
+  const content = parseJsonObjectIfString(payload.content) ?? messageContent;
+  if (!text) {
+    text = readNonEmptyString(content?.text) || readNonEmptyString(content?.description);
+  }
+  // A file share may carry the caption in `content.comment` (REST / Message
+  // Object shape) or directly on `message.comment` (`type: "attachment"`
+  // shape used by participation_handler and message_details). Check all
+  // documented caption locations so the agent sees what the user said
+  // alongside the attachment across every handler.
+  if (!text) {
+    const dataObj =
+      payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+        ? payload.data
+        : undefined;
+    text =
+      readNonEmptyString(content?.comment) ||
+      readNonEmptyString(messageObject?.comment) ||
+      readNonEmptyString(payload.comment) ||
+      readNonEmptyString(dataObj?.comment) ||
+      readMessageComment(dataObj?.message) ||
+      readMessageComment(messageDetailsObj?.message);
   }
   return { text, messageId, time, type, richText, revision, isEdited };
 }
@@ -697,16 +731,21 @@ function extractMessageText(payload: CliqWebhookPayload): ExtractedCliqMessage {
 /**
  * Parse file attachments from a Cliq message payload. A `type: "file"` message
  * carries a single file under `content.file.{id,name,type}` with an optional
- * `content.comment` caption. Some Deluge handlers also forward a bare `file`
- * name string or an `attachments` array; both are tolerated. The `params`
- * wrapper is unwrapped by the caller before this runs.
+ * `content.comment` caption; `type: "attachment"` payloads (participation /
+ * message_details) carry `file` and `comment` directly on the message object.
+ * Some Deluge handlers also forward a bare `file` name string or an
+ * `attachments` array; both are tolerated. The `params` wrapper is unwrapped
+ * by the caller before this runs.
  *
  * A legacy JSON-only Message handler may deliver only attachment names.
  * Such entries are surfaced with `fileId` unset; the dispatch path attempts a
  * chat-history lookup. Current generated handlers carry the original FILE
  * bytes as multipart parts, and structured ID/URL variants are normalized.
  */
-function extractMessageAttachments(payload: CliqWebhookPayload): CliqInboundAttachment[] {
+function extractMessageAttachments(
+  payload: CliqWebhookPayload,
+  messageDetailsObj?: Record<string, unknown>,
+): CliqInboundAttachment[] {
   const out: CliqInboundAttachment[] = [];
   const append = (attachments: CliqInboundAttachment[]) => {
     for (const attachment of attachments) {
@@ -718,15 +757,25 @@ function extractMessageAttachments(payload: CliqWebhookPayload): CliqInboundAtta
       if (!duplicate) out.push(attachment);
     }
   };
-  const messageObject = payload.message && typeof payload.message === "object"
-    ? payload.message
-    : undefined;
-  const content = payload.content && typeof payload.content === "object"
-    ? payload.content
-    : messageObject?.content && typeof messageObject.content === "object"
-      ? messageObject.content
+  const messageObject =
+    payload.message && typeof payload.message === "object" && !Array.isArray(payload.message)
+      ? payload.message
       : undefined;
-  const caption = content?.comment?.trim() || undefined;
+  const content =
+    parseJsonObjectIfString(payload.content) ??
+    (messageObject ? parseJsonObjectIfString(messageObject.content) : undefined);
+  const dataObj =
+    payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+      ? payload.data
+      : undefined;
+  const caption =
+    readNonEmptyString(content?.comment) ||
+    readNonEmptyString(messageObject?.comment) ||
+    readNonEmptyString(payload.comment) ||
+    readNonEmptyString(dataObj?.comment) ||
+    readMessageComment(dataObj?.message) ||
+    readMessageComment(messageDetailsObj?.message) ||
+    undefined;
   append(normalizeCliqAttachments(content, caption));
   append(normalizeCliqAttachments(messageObject?.attachments, caption));
   if (typeof messageObject?.file !== "string") {
@@ -967,7 +1016,7 @@ export function parseCliqWebhookPayload(
     topLevelMessage: originalTopLevelMessage,
     dataMessage: originalDataMessage,
   });
-  const extracted = extractMessageText(payload);
+  const extracted = extractMessageText(payload, messageDetailsObj);
   const { text } = extracted;
   const time =
     extracted.time ||
@@ -979,7 +1028,7 @@ export function parseCliqWebhookPayload(
         : undefined,
     );
   const messageId = nativeIdInfo.id || normalizeNativeMessageId(extracted.messageId);
-  const attachments = extractMessageAttachments(payload);
+  const attachments = extractMessageAttachments(payload, messageDetailsObj);
   // Forwarded-message context (issue #223). A forward carries its original
   // body outside the plain `message` string the bot Message handler receives,
   // so a caption-less forward used to hit the `!bodyText` reject below and
@@ -1766,7 +1815,7 @@ export async function dispatchCliqInbound(params: {
   });
   // Strip the bot @handle from the text the agent sees so the agent doesn't
   // echo it back and so command detection operates on the clean instruction.
-  const cleanText = stripCliqMentions(parsed.text, account);
+  let cleanText = stripCliqMentions(parsed.text, account);
   // Stop / abort intent (issue #51): recognize `stop` / `/stop` / `esc` +
   // common localized equivalents and let the SDK's fast-abort dispatch path
   // cancel the in-flight run for this session + send the "Stopped." reply,
@@ -1912,6 +1961,34 @@ export async function dispatchCliqInbound(params: {
   // ack-vs-dispatch race in the durable-ingest route tests.
   const recoveryEnabled =
     account.replyContextRecovery?.enabled === true && Boolean(account.refreshToken);
+  // Issue #412: if an attachment arrived with no caption (synthesized
+  // `<media:...>` / `<file:...>` placeholder) and history-read recovery is
+  // enabled, best-effort recover the caption from chat history.
+  if (
+    recoveryEnabled &&
+    parsed.handler !== "catchup" &&
+    parsed.attachments.length > 0 &&
+    isCliqMediaPlaceholderText(cleanText, parsed.attachments)
+  ) {
+    const recoveredCaption = await resolveCliqCaptionFromHistory({
+      client,
+      chatId: parsed.chatId || undefined,
+      messageId: parsed.nativeMessageId ?? parsed.messageId,
+      senderId: parsed.senderId,
+      timestamp: parsed.timestamp,
+      messageDetailsTimeMs: parsed.messageDetailsTimeMs,
+      attachments: parsed.attachments,
+      onError,
+    });
+    if (recoveredCaption) {
+      const strippedCaption = stripCliqMentions(recoveredCaption, account).trim();
+      if (strippedCaption) {
+        cleanText = isCliqNameOnlyFilePlaceholder(cleanText)
+          ? `${cleanText}\n${strippedCaption}`
+          : strippedCaption;
+      }
+    }
+  }
   const recoveredContext = recoveryEnabled && !parsed.replyTo?.text
     ? await recoverCliqInboundContextFromHistory({
       client,
