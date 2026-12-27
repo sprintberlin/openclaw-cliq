@@ -604,7 +604,7 @@
       },
       "ackReactionActiveTurn": {
         "type": "string",
-        "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+        "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM or channel message arrives while another turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
       },
       "ackReactionScope": {
         "type": "string",
@@ -1407,7 +1407,7 @@
             },
             "ackReactionActiveTurn": {
               "type": "string",
-              "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+              "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM or channel message arrives while another turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
             },
             "ackReactionScope": {
               "type": "string",
@@ -2270,7 +2270,7 @@
           },
           "ackReactionActiveTurn": {
             "type": "string",
-            "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+            "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM or channel message arrives while another turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
           },
           "ackReactionScope": {
             "type": "string",
@@ -3073,7 +3073,7 @@
                 },
                 "ackReactionActiveTurn": {
                   "type": "string",
-                  "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+                  "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM or channel message arrives while another turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
                 },
                 "ackReactionScope": {
                   "type": "string",

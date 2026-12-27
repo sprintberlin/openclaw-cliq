@@ -652,6 +652,165 @@ describe("dispatchCliqInbound active-turn ack reaction (#407)", () => {
     expect(infos[1]).toContain("ackClass=active_turn");
   });
 
+  it("posts ackReaction on a fresh channel turn and ackReactionActiveTurn on an overlapping channel follow-up (#411)", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const client = makeClient();
+    const account = makeAccount({
+      ackReaction: "\u{1F440}",
+      ackReactionActiveTurn: "\u23F3",
+      groupPolicy: "open",
+    });
+    const channel = (text: string, messageId: string): Partial<ParsedCliqInbound> => ({
+      text,
+      messageId,
+      nativeMessageId: messageId,
+      chatId: "CT_ch_1",
+      channelId: "CT_ch_1",
+      channelUniqueName: "general",
+      isGroup: true,
+      isMention: true,
+      mentionIds: ["mybot"],
+    });
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed(channel("first channel", "m-ch-1")),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed(channel("second channel", "m-ch-2")),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.addMessageReaction).toHaveBeenNthCalledWith(1, {
+      chatId: "CT_ch_1",
+      messageId: "m-ch-1",
+      emoji: "\u{1F440}",
+    });
+    expect(client.addMessageReaction).toHaveBeenNthCalledWith(2, {
+      chatId: "CT_ch_1",
+      messageId: "m-ch-2",
+      emoji: "\u23F3",
+    });
+    expect(client.removeMessageReaction).not.toHaveBeenCalled();
+    expect(infos[0]).toContain("ackClass=fresh");
+    expect(infos[1]).toContain("ackClass=active_turn");
+  });
+
+  it("keeps different channels independent: a message in another channel while one is active still gets the fresh reaction (#411)", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const client = makeClient();
+    const account = makeAccount({ ackReaction: "\u{1F440}", ackReactionActiveTurn: "\u23F3", groupPolicy: "open" });
+    const channel = (uniqueName: string, chatId: string, messageId: string): Partial<ParsedCliqInbound> => ({
+      text: `msg ${messageId}`,
+      messageId,
+      nativeMessageId: messageId,
+      chatId,
+      channelId: chatId,
+      channelUniqueName: uniqueName,
+      isGroup: true,
+      isMention: true,
+      mentionIds: ["mybot"],
+    });
+    const runtimeOther = makeRuntime();
+    (runtimeOther.channel.routing as { resolveAgentRoute: unknown }).resolveAgentRoute = () => ({
+      agentId: "main",
+      sessionKey: "s-other",
+    });
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed(channel("general", "CT_ch_1", "m-a")),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime: runtimeOther,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed(channel("random", "CT_ch_2", "m-b")),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.addMessageReaction).toHaveBeenCalledTimes(2);
+    expect(client.addMessageReaction).toHaveBeenNthCalledWith(2, {
+      chatId: "CT_ch_2",
+      messageId: "m-b",
+      emoji: "\u{1F440}",
+    });
+    expect(infos[1]).toContain("ackClass=fresh");
+  });
+
+  it("still honors the ack scope for overlapping channel messages: unmentioned follow-up gets no reaction under group-mentions (#411)", async () => {
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const client = makeClient();
+    const account = makeAccount({
+      ackReaction: "\u{1F440}",
+      ackReactionActiveTurn: "\u23F3",
+      ackReactionScope: "group-mentions",
+      groupPolicy: "open",
+    });
+    const base: Partial<ParsedCliqInbound> = {
+      chatId: "CT_ch_1",
+      channelId: "CT_ch_1",
+      channelUniqueName: "general",
+      isGroup: true,
+    };
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({ ...base, text: "hi bot", messageId: "m-1", nativeMessageId: "m-1", isMention: true, mentionIds: ["mybot"] }),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({ ...base, text: "just chatting", messageId: "m-2", nativeMessageId: "m-2", isMention: false, mentionIds: [] }),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.addMessageReaction).toHaveBeenCalledTimes(1);
+    expect(client.addMessageReaction).toHaveBeenCalledWith({
+      chatId: "CT_ch_1",
+      messageId: "m-1",
+      emoji: "\u{1F440}",
+    });
+  });
+
   it("supports Zomoji shortcode and guarded chat.history.id lookup on an overlapping DM", async () => {
     const infos: string[] = [];
     setCliqDefaultLogger({ info: (m) => { infos.push(m); } });

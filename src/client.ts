@@ -603,8 +603,9 @@ export interface CliqChannelConfig {
   ackReactionScope?: CliqAckReactionScope;
   /**
    * Emoji (unicode or Zomoji shortcode) added as an add-only acknowledgement
-   * reaction instead of {@link ackReaction} when a DM arrives while another
-   * DM turn is already active on the same conversation lane (issue #407).
+   * reaction instead of {@link ackReaction} when a DM or channel message
+   * arrives while another turn is already active on the same conversation
+   * lane (issues #407, #411).
    * Defaults to {@link DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN} (`"⏳"`). Set to
    * `""` to disable only the overlapping-turn reaction while leaving fresh-turn
    * acks unchanged.
@@ -1102,8 +1103,9 @@ export interface ResolvedCliqAccount {
    */
   ackReactionScope?: CliqAckReactionScope;
   /**
-   * Resolved ack-reaction emoji for overlapping DMs arriving during an active
-   * turn (`channels.cliq.ackReactionActiveTurn`, issue #407). Defaults to
+   * Resolved ack-reaction emoji for overlapping DMs and channel messages
+   * arriving during an active turn (`channels.cliq.ackReactionActiveTurn`,
+   * issues #407, #411). Defaults to
    * {@link DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN}; `""` disables only the
    * overlapping-turn reaction.
    */

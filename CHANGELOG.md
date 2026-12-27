@@ -13,6 +13,8 @@ publish workflow extracts the matching section as the release notes (see
 
 ### Added
 
+- The active-turn ack reaction (`channels.cliq.ackReactionActiveTurn`, #407) now also applies to channel follow-ups: a channel message arriving while another turn is already active on the same `(accountId, sessionKey, target)` lane gets the hourglass instead of the eyes reaction ([#411](https://github.com/sprintberlin/openclaw-cliq/issues/411)). All existing ack gates still apply; reactions stay add-only. No new config field or OAuth scope.
+
 - **Cliq-only `channels.cliq.ackReactionScope` override for the automatic ack reaction (#409).**
   - Optional enum (`all` | `direct` | `group-all` | `group-mentions` | `off` | `none`; declared in all four manifest schema blocks, also per account). When set it replaces `messages.ackReactionScope` for Cliq turns only; when unset the global scope applies unchanged, so other channels are unaffected. Invalid values fall back to the global scope. Lets DMs get the `👀` reaction (and skip the `💭` placeholder) while the global scope stays e.g. `group-all`. No new OAuth scope.
 

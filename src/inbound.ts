@@ -2289,31 +2289,33 @@ export async function dispatchCliqInbound(params: {
   }
   const contentTurn = beginCliqContentTurn(parsed, account);
   const isLikelyRedelivery = contentTurn?.hadInFlightTurn ?? false;
-  // Issue #385: do not post a second eager thinking placeholder for a DM
-  // arriving while another DM turn is already active on the same conversation
-  // lane. Core may accept the new DM as a steer into the active run or as a
-  // deferred follow-up; either way it will never consume a second placeholder.
-  // Dispatch still proceeds normally so steers and follow-ups are delivered.
+  // Issues #385 and #411: do not post a second eager thinking placeholder for
+  // a message arriving while another turn is already active on the same
+  // conversation lane. Core may accept the new message as a steer into the
+  // active run or as a deferred follow-up; either way it will never consume a
+  // second placeholder. Dispatch still proceeds normally so steers and
+  // follow-ups are delivered.
   activeConversationTurn =
-    !parsed.isGroup && !isAbort && !isLikelyRedelivery
+    !isAbort && !isLikelyRedelivery
       ? beginCliqActiveConversationTurn({
           accountId: account.accountId,
           sessionKey: route.sessionKey,
           target: deliverTo,
         })
       : null;
-  const hasActiveDmTurn = activeConversationTurn?.hadActiveTurn ?? false;
-  // Ack reaction (issues #390, #407): when a native Cliq message id, a usable
-  // refresh token, and a non-empty `channels.cliq.ackReaction` are present,
-  // post one reaction to the user's message at turn start (honoring the
-  // Cliq-only `channels.cliq.ackReactionScope` override, else the global
-  // `messages.ackReactionScope`). When another DM turn is already active on
-  // the same conversation lane (`hasActiveDmTurn`), use
-  // `channels.cliq.ackReactionActiveTurn` instead (add-only; empty string
-  // disables only the overlapping-turn reaction). On success, suppress the
-  // thinking placeholder for this turn; on any failure or skip, never fail
-  // the turn and keep `!hasActiveDmTurn` guarding placeholder posting.
-  const ackReactionClass: CliqAckReactionClass = hasActiveDmTurn
+  const hasActiveConversationTurn = activeConversationTurn?.hadActiveTurn ?? false;
+  // Ack reaction (issues #390, #407, #411): when a native Cliq message id, a
+  // usable refresh token, and a non-empty `channels.cliq.ackReaction` are
+  // present, post one reaction to the user's message at turn start (honoring
+  // the Cliq-only `channels.cliq.ackReactionScope` override, else the global
+  // `messages.ackReactionScope`). When another DM or channel turn is already
+  // active on the same conversation lane (`hasActiveConversationTurn`,
+  // issue #411), use `channels.cliq.ackReactionActiveTurn` instead (add-only;
+  // empty string disables only the overlapping-turn reaction). On success,
+  // suppress the thinking placeholder for this turn; on any failure or skip,
+  // never fail the turn and keep `!hasActiveConversationTurn` guarding
+  // placeholder posting.
+  const ackReactionClass: CliqAckReactionClass = hasActiveConversationTurn
     ? "active_turn"
     : "fresh";
   const normalAckReactionEmoji =
@@ -2322,7 +2324,7 @@ export async function dispatchCliqInbound(params: {
     typeof account.ackReactionActiveTurn === "string"
       ? account.ackReactionActiveTurn.trim()
       : "";
-  const ackReactionEmoji = hasActiveDmTurn
+  const ackReactionEmoji = hasActiveConversationTurn
     ? normalAckReactionEmoji
       ? activeTurnAckReactionEmoji
       : ""
@@ -2435,7 +2437,7 @@ export async function dispatchCliqInbound(params: {
     account.refreshToken &&
     !isAbort &&
     !isLikelyRedelivery &&
-    !hasActiveDmTurn &&
+    !hasActiveConversationTurn &&
     // Issue #283: an unmentioned always-on group turn must be able to end
     // silently. A placeholder posted before the agent runs would either leak
     // as a stray `💭 …` or be rewritten into a failure bubble for chatter

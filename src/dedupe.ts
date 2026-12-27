@@ -313,16 +313,16 @@ export interface CliqActiveConversationTurn {
 const activeConversationTurns = new Map<string, number>();
 
 /**
- * Track active in-flight DM turns per `(accountId, sessionKey, target)` so a
- * second, different DM arriving while turn 1 is still active does not post an
- * eager thinking placeholder that Core will immediately strand when accepting
- * the message as a steer or deferred follow-up (issue #385).
+ * Track active in-flight DM and channel turns per `(accountId, sessionKey,
+ * target)` so a second message arriving while turn 1 is still active does not
+ * post an eager thinking placeholder that Core will immediately strand when
+ * accepting the message as a steer or deferred follow-up (issues #385, #411).
  *
  * Distinct from {@link beginCliqInFlightEventTurn} (#363), which suppresses
  * identical-content `evt:` retries from dispatching a second agent run: this
- * helper never suppresses dispatch — it only reports whether an earlier DM
- * turn is already active on the same conversation lane so the caller can skip
- * posting a second placeholder.
+ * helper never suppresses dispatch — it only reports whether an earlier turn
+ * is already active on the same conversation lane so the caller can skip
+ * posting a second placeholder and select the active-turn reaction.
  *
  * Strictly in-flight only: `finish()` decrements the counter and clears the
  * entry when the last overlapping turn settles, so sequential turns always
@@ -337,7 +337,7 @@ export function beginCliqActiveConversationTurn(params: {
   const target = params.target?.trim() ?? "";
   if (!session || !target) return null;
   const ns = params.accountId ?? "default";
-  const key = `cliq:${ns}:dm-active:${session}:${target}`;
+  const key = `cliq:${ns}:active:${session}:${target}`;
   const active = activeConversationTurns.get(key) ?? 0;
   activeConversationTurns.set(key, active + 1);
   let finished = false;
