@@ -602,6 +602,10 @@
         "type": "string",
         "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
       },
+      "ackReactionActiveTurn": {
+        "type": "string",
+        "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+      },
       "debugCapturePayloads": {
         "type": "object",
         "additionalProperties": false,
@@ -1388,6 +1392,10 @@
             "ackReaction": {
               "type": "string",
               "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
+            },
+            "ackReactionActiveTurn": {
+              "type": "string",
+              "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
             },
             "debugCapturePayloads": {
               "type": "object",
@@ -2236,6 +2244,10 @@
             "type": "string",
             "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
           },
+          "ackReactionActiveTurn": {
+            "type": "string",
+            "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
+          },
           "debugCapturePayloads": {
             "type": "object",
             "additionalProperties": false,
@@ -3022,6 +3034,10 @@
                 "ackReaction": {
                   "type": "string",
                   "description": "Emoji (unicode or Zomoji shortcode) added to the user's inbound message at turn start when a native Cliq message id and a refresh token with ZohoCliq.messageactions.CREATE are available. Defaults to \"👀\". Set to \"\" to disable."
+                },
+                "ackReactionActiveTurn": {
+                  "type": "string",
+                  "description": "Emoji (unicode or Zomoji shortcode) added instead of ackReaction when a DM arrives while another DM turn is already active on the same conversation lane (add-only; never removes or rotates reactions). Defaults to \"⏳\". Set to \"\" to disable only the overlapping-turn reaction."
                 },
                 "debugCapturePayloads": {
                   "type": "object",

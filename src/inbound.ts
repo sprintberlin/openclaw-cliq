@@ -41,6 +41,7 @@ import {
   extractCliqMessageDetailsDiagnostics,
   formatCliqInboundEventDiag,
   resolveCliqAckReactionDecision,
+  type CliqAckReactionClass,
   type CliqAckReactionOutcome,
   type CliqHistoryIdDiagnostics,
   type CliqMessageDetailsDiagnostics,
@@ -2275,14 +2276,29 @@ export async function dispatchCliqInbound(params: {
         })
       : null;
   const hasActiveDmTurn = activeConversationTurn?.hadActiveTurn ?? false;
-  // Ack reaction (issue #390): when a native Cliq message id, a usable
+  // Ack reaction (issues #390, #407): when a native Cliq message id, a usable
   // refresh token, and a non-empty `channels.cliq.ackReaction` are present,
   // post one reaction to the user's message at turn start (honoring
-  // `messages.ackReactionScope`). On success, suppress the thinking
-  // placeholder for this turn; on any failure, keep the placeholder. No
-  // removal or rotation; reaction failures never fail a turn.
-  const ackReactionEmoji =
+  // `messages.ackReactionScope`). When another DM turn is already active on
+  // the same conversation lane (`hasActiveDmTurn`), use
+  // `channels.cliq.ackReactionActiveTurn` instead (add-only; empty string
+  // disables only the overlapping-turn reaction). On success, suppress the
+  // thinking placeholder for this turn; on any failure or skip, never fail
+  // the turn and keep `!hasActiveDmTurn` guarding placeholder posting.
+  const ackReactionClass: CliqAckReactionClass = hasActiveDmTurn
+    ? "active_turn"
+    : "fresh";
+  const normalAckReactionEmoji =
     typeof account.ackReaction === "string" ? account.ackReaction.trim() : "";
+  const activeTurnAckReactionEmoji =
+    typeof account.ackReactionActiveTurn === "string"
+      ? account.ackReactionActiveTurn.trim()
+      : "";
+  const ackReactionEmoji = hasActiveDmTurn
+    ? normalAckReactionEmoji
+      ? activeTurnAckReactionEmoji
+      : ""
+    : normalAckReactionEmoji;
   const ackReactionScope = (
     cfg as unknown as { messages?: { ackReactionScope?: unknown } }
   ).messages?.ackReactionScope;
@@ -2378,6 +2394,7 @@ export async function dispatchCliqInbound(params: {
       hasNativeId: Boolean(resolvedNativeMessageId),
       messageDetails: parsed.messageDetailsDiag,
       historyId: historyIdDiag,
+      ackClass: ackReactionClass,
       ack: ackOutcome,
     }),
   );

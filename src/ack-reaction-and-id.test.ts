@@ -10,7 +10,14 @@ import {
   type CliqRuntime,
   type ParsedCliqInbound,
 } from "./inbound.js";
-import { resolveCliqConfig, DEFAULT_CLIQ_ACK_REACTION, type ResolvedCliqAccount } from "./client.js";
+import {
+  resolveCliqConfig,
+  DEFAULT_CLIQ_ACK_REACTION,
+  DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN,
+  type CliqChatMessageRef,
+  type ResolvedCliqAccount,
+} from "./client.js";
+import { setCliqDefaultLogger } from "./logger.js";
 import {
   buildCliqHandlerScript,
   planCliqHandlerProvisioning,
@@ -50,6 +57,7 @@ function makeAccount(overrides: Partial<ResolvedCliqAccount> = {}): ResolvedCliq
     streaming: { mode: "off", progress: {} },
     refreshToken: "rt-1",
     ackReaction: DEFAULT_CLIQ_ACK_REACTION,
+    ackReactionActiveTurn: DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN,
     thinking: { mode: "placeholder", text: "💭 …", animate: "off" },
     welcome: { enabled: false, text: "", textRejoin: "" },
     pairing: {
@@ -299,6 +307,16 @@ describe("ackReaction config and scope gating (#390)", () => {
     expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReaction: "👍" } } } as unknown as OpenClawConfig).ackReaction).toBe("👍");
   });
 
+  it("defaults channels.cliq.ackReactionActiveTurn to a non-eyes emoji and allows disabling with empty string (#407)", () => {
+    const base = { clientId: "id", clientSecret: "sec", botId: "bot" };
+    const defaultCfg = resolveCliqConfig({ channels: { cliq: base } } as unknown as OpenClawConfig);
+    expect(defaultCfg.ackReactionActiveTurn).toBe("⏳");
+    expect(defaultCfg.ackReactionActiveTurn).not.toBe(defaultCfg.ackReaction);
+    expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReactionActiveTurn: "" } } } as unknown as OpenClawConfig).ackReactionActiveTurn).toBe("");
+    expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReactionActiveTurn: ":hourglass:" } } } as unknown as OpenClawConfig).ackReactionActiveTurn).toBe(":hourglass:");
+    expect(resolveCliqConfig({ channels: { cliq: { ...base, ackReactionActiveTurn: "  🔁  " } } } as unknown as OpenClawConfig).ackReactionActiveTurn).toBe("🔁");
+  });
+
   it("honors messages.ackReactionScope", () => {
     expect(shouldSendCliqAckReaction({ scope: "all", isDirect: false, isGroup: true, effectiveWasMentioned: false, isReplyToBot: false })).toBe(true);
     expect(shouldSendCliqAckReaction({ scope: "direct", isDirect: true, isGroup: false, effectiveWasMentioned: true, isReplyToBot: false })).toBe(true);
@@ -352,6 +370,7 @@ describe("dispatchCliqInbound ack reaction + placeholder suppression (#390)", ()
       deleteMessage: vi.fn(async () => true),
       downloadAttachment: vi.fn(async () => ({ bytes: new Uint8Array(), contentType: "application/octet-stream" })),
       addMessageReaction: addReaction,
+      removeMessageReaction: vi.fn(async () => true),
     };
   }
 
@@ -439,6 +458,403 @@ describe("dispatchCliqInbound ack reaction + placeholder suppression (#390)", ()
     });
     expect(addReaction).not.toHaveBeenCalled();
     expect(clientNoRt.sendMessage).not.toHaveBeenCalled(); // placeholder also needs refreshToken
+  });
+});
+
+describe("dispatchCliqInbound active-turn ack reaction (#407)", () => {
+  beforeEach(() => {
+    resetCliqDedupeForTest();
+  });
+
+  afterEach(() => {
+    setCliqDefaultLogger(null);
+  });
+
+  function makeParsed(overrides: Partial<ParsedCliqInbound> = {}): ParsedCliqInbound {
+    return {
+      text: "first dm",
+      messageId: "native-msg-1",
+      nativeMessageId: "native-msg-1",
+      nativeMessageIdSource: "message_details.message.id",
+      timestamp: "2026-12-27T12:00:00.000Z",
+      senderId: "u-1",
+      senderName: "Alice",
+      chatId: "CT_dm_1",
+      isGroup: false,
+      isMention: false,
+      mentionIds: [],
+      attachments: [],
+      handler: "message",
+      ...overrides,
+    };
+  }
+
+  function makeClient(opts: {
+    addReaction?: (params: { chatId: string; messageId: string; emoji: string }) => Promise<boolean>;
+    listChatMessages?: () => Promise<CliqChatMessageRef[]>;
+  } = {}) {
+    return {
+      sendMessage: vi.fn(async () => ({ messageId: "bot-msg-1", chatId: "CT_dm_1" })),
+      sendCard: vi.fn(async () => ({ messageId: "bot-card-1", chatId: "CT_dm_1" })),
+      sendMediaMessage: vi.fn(async () => ({ messageId: "bot-media-1", chatId: "CT_dm_1" })),
+      editMessage: vi.fn(async () => ({ messageId: "bot-msg-1", chatId: "CT_dm_1" })),
+      resolveChannelChatId: vi.fn(async () => undefined),
+      listChatMessages: vi.fn(opts.listChatMessages ?? (async () => [])),
+      deleteMessage: vi.fn(async () => true),
+      downloadAttachment: vi.fn(async () => ({ bytes: new Uint8Array(), contentType: "application/octet-stream" })),
+      addMessageReaction: vi.fn(opts.addReaction ?? (async () => true)),
+      removeMessageReaction: vi.fn(async () => true),
+    };
+  }
+
+  function makeDeferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  function makeHeldRuntime(firstEntered: () => void, releaseFirst: Promise<void>): CliqRuntime {
+    let call = 0;
+    return {
+      channel: {
+        routing: {
+          resolveAgentRoute: () => ({ agentId: "main", sessionKey: "s-1" }),
+        },
+        session: {
+          resolveStorePath: () => "/tmp/store",
+          recordInboundSession: vi.fn(),
+        },
+        reply: {
+          resolveEnvelopeFormatOptions: () => ({}),
+          formatAgentEnvelope: (p) => String(p.body ?? ""),
+          finalizeInboundContext: (f) => f,
+          dispatchReplyWithBufferedBlockDispatcher: vi.fn(async () => ({})),
+        },
+        inbound: {
+          run: vi.fn(async () => {
+            call++;
+            if (call === 1) {
+              firstEntered();
+              await releaseFirst;
+            }
+            return {
+              admission: { kind: "dispatch" },
+              dispatched: true,
+              dispatchResult: { counts: { final: 1 } },
+            };
+          }),
+        },
+        pairing: {
+          buildPairingReply: () => "pair",
+          upsertPairingRequest: async () => ({ code: "ABC", created: true }),
+        },
+      },
+    };
+  }
+
+  it("posts ackReaction on a fresh turn and ackReactionActiveTurn (add-only) on an overlapping DM, logging ackClass", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const client = makeClient();
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account: makeAccount({ ackReaction: "👀", ackReactionActiveTurn: "⏳" }),
+      parsed: makeParsed({ text: "first", messageId: "m-1", nativeMessageId: "m-1" }),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account: makeAccount({ ackReaction: "👀", ackReactionActiveTurn: "⏳" }),
+      parsed: makeParsed({ text: "second", messageId: "m-2", nativeMessageId: "m-2" }),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.addMessageReaction).toHaveBeenCalledTimes(2);
+    expect(client.addMessageReaction).toHaveBeenNthCalledWith(1, {
+      chatId: "CT_dm_1",
+      messageId: "m-1",
+      emoji: "👀",
+    });
+    expect(client.addMessageReaction).toHaveBeenNthCalledWith(2, {
+      chatId: "CT_dm_1",
+      messageId: "m-2",
+      emoji: "⏳",
+    });
+    expect(client.removeMessageReaction).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    expect(infos).toHaveLength(2);
+    expect(infos[0]).toContain("ack=sent");
+    expect(infos[0]).toContain("ackClass=fresh");
+    expect(infos[1]).toContain("ack=sent");
+    expect(infos[1]).toContain("ackClass=active_turn");
+  });
+
+  it("supports Zomoji shortcode and guarded chat.history.id lookup on an overlapping DM", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const ts = Date.parse("2026-12-27T12:00:05.000Z");
+    const client = makeClient({
+      listChatMessages: async () => [
+        {
+          messageId: "hist-m-2",
+          chatId: "CT_dm_1",
+          text: "second from history",
+          senderId: "u-1",
+          timestamp: String(ts + 50),
+        },
+      ],
+    });
+    const account = makeAccount({ ackReaction: "👀", ackReactionActiveTurn: ":hourglass:" });
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({ text: "first", messageId: "m-1", nativeMessageId: "m-1" }),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({
+        text: "second from history",
+        messageId: "evt:2",
+        nativeMessageId: undefined,
+        nativeMessageIdSource: "none",
+        messageDetailsTimeMs: ts,
+      }),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.listChatMessages).toHaveBeenCalledTimes(1);
+    expect(client.addMessageReaction).toHaveBeenNthCalledWith(2, {
+      chatId: "CT_dm_1",
+      messageId: "hist-m-2",
+      emoji: ":hourglass:",
+    });
+    expect(client.removeMessageReaction).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    expect(infos[1]).toContain("nativeMessageIdSource=chat.history.id");
+    expect(infos[1]).toContain("ack=sent");
+    expect(infos[1]).toContain("ackClass=active_turn");
+  });
+
+  it("disables only the overlapping-turn reaction when ackReactionActiveTurn is empty, without posting a placeholder", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const client = makeClient();
+    const account = makeAccount({ ackReaction: "👀", ackReactionActiveTurn: "" });
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({ text: "first", messageId: "m-1", nativeMessageId: "m-1" }),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({
+        text: "second",
+        messageId: "evt:2",
+        nativeMessageId: undefined,
+        nativeMessageIdSource: "none",
+        messageDetailsTimeMs: Date.parse("2026-12-27T12:00:05.000Z"),
+      }),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.addMessageReaction).toHaveBeenCalledTimes(1);
+    expect(client.addMessageReaction).toHaveBeenCalledWith({
+      chatId: "CT_dm_1",
+      messageId: "m-1",
+      emoji: "👀",
+    });
+    expect(client.listChatMessages).not.toHaveBeenCalled();
+    expect(client.removeMessageReaction).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
+    expect(infos[0]).toContain("ack=sent");
+    expect(infos[0]).toContain("ackClass=fresh");
+    expect(infos[1]).toContain("ack=skipped");
+    expect(infos[1]).toContain("ackSkip=emoji_empty");
+    expect(infos[1]).toContain("ackClass=active_turn");
+  });
+
+  it("skips overlapping-turn reaction when normal ackReaction is empty (no history lookup, no placeholder)", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const client = makeClient();
+    const account = makeAccount({ ackReaction: "", ackReactionActiveTurn: "⏳" });
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({ text: "first", messageId: "m-1", nativeMessageId: "m-1" }),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+      account,
+      parsed: makeParsed({
+        text: "second",
+        messageId: "evt:2",
+        nativeMessageId: undefined,
+        nativeMessageIdSource: "none",
+        messageDetailsTimeMs: Date.parse("2026-12-27T12:00:05.000Z"),
+      }),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.addMessageReaction).not.toHaveBeenCalled();
+    expect(client.listChatMessages).not.toHaveBeenCalled();
+    // Fresh turn keeps its placeholder; overlapping turn must NOT post a second placeholder.
+    expect(client.sendMessage).toHaveBeenCalledTimes(1);
+    expect(infos[0]).toContain("ack=skipped");
+    expect(infos[0]).toContain("ackSkip=emoji_empty");
+    expect(infos[0]).toContain("ackClass=fresh");
+    expect(infos[1]).toContain("ack=skipped");
+    expect(infos[1]).toContain("ackSkip=emoji_empty");
+    expect(infos[1]).toContain("ackClass=active_turn");
+  });
+
+  it("does not fail the turn or post a second placeholder when the overlapping-turn reaction fails or throws", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+
+    for (const mode of ["false", "throw"] as const) {
+      resetCliqDedupeForTest();
+      infos.length = 0;
+      const entered = makeDeferred();
+      const release = makeDeferred();
+      const runtime = makeHeldRuntime(entered.resolve, release.promise);
+      let call = 0;
+      const client = makeClient({
+        addReaction: async () => {
+          call++;
+          if (call === 2) {
+            if (mode === "throw") throw new Error("oauthtoken_scope_invalid");
+            return false;
+          }
+          return true;
+        },
+      });
+      const onError = vi.fn();
+      const account = makeAccount({ ackReaction: "👀", ackReactionActiveTurn: "⏳" });
+
+      const firstTurn = dispatchCliqInbound({
+        runtime,
+        cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+        account,
+        parsed: makeParsed({ text: "first", messageId: "m-1", nativeMessageId: "m-1" }),
+        client,
+        onError,
+      });
+      await entered.promise;
+
+      await dispatchCliqInbound({
+        runtime,
+        cfg: { channels: { cliq: {} } } as unknown as OpenClawConfig,
+        account,
+        parsed: makeParsed({ text: "second", messageId: "m-2", nativeMessageId: "m-2" }),
+        client,
+        onError,
+      });
+
+      release.resolve();
+      await firstTurn;
+
+      expect(client.addMessageReaction).toHaveBeenCalledTimes(2);
+      expect(client.removeMessageReaction).not.toHaveBeenCalled();
+      expect(client.sendMessage).not.toHaveBeenCalled();
+      expect(infos[1]).toContain("ack=failed");
+      expect(infos[1]).toContain("ackClass=active_turn");
+      if (mode === "throw") {
+        expect(onError).toHaveBeenCalledWith(expect.any(Error), { kind: "ack-reaction" });
+      }
+    }
+  });
+
+  it("honors messages.ackReactionScope=off on an overlapping DM without posting a placeholder", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    const entered = makeDeferred();
+    const release = makeDeferred();
+    const runtime = makeHeldRuntime(entered.resolve, release.promise);
+    const client = makeClient();
+    const cfg = { channels: { cliq: {} }, messages: { ackReactionScope: "off" } } as unknown as OpenClawConfig;
+    const account = makeAccount({ ackReaction: "👀", ackReactionActiveTurn: "⏳" });
+
+    const firstTurn = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account,
+      parsed: makeParsed({ text: "first", messageId: "m-1", nativeMessageId: "m-1" }),
+      client,
+    });
+    await entered.promise;
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg,
+      account,
+      parsed: makeParsed({ text: "second", messageId: "m-2", nativeMessageId: "m-2" }),
+      client,
+    });
+
+    release.resolve();
+    await firstTurn;
+
+    expect(client.addMessageReaction).not.toHaveBeenCalled();
+    // Fresh turn keeps its placeholder; overlapping turn must NOT post a second placeholder.
+    expect(client.sendMessage).toHaveBeenCalledTimes(1);
+    expect(infos[0]).toContain("ack=skipped");
+    expect(infos[0]).toContain("ackSkip=scope");
+    expect(infos[0]).toContain("ackClass=fresh");
+    expect(infos[1]).toContain("ack=skipped");
+    expect(infos[1]).toContain("ackSkip=scope");
+    expect(infos[1]).toContain("ackClass=active_turn");
   });
 });
 

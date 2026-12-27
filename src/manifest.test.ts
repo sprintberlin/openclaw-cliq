@@ -504,6 +504,13 @@ describe("cliq streaming manifest defaults (issue #181 and #207)", () => {
     expect(channelSchema.properties?.streaming?.properties?.finalDelivery?.default).toBe("edit");
   });
 
+  it("declares ackReactionActiveTurn in every schema copy without a manifest default (issue #407)", () => {
+    for (const schema of [channelSchema, topLevelSchema, accountSchema, topLevelAccountSchema]) {
+      expect(schema?.properties?.ackReactionActiveTurn?.type).toBe("string");
+      expect(schema?.properties?.ackReactionActiveTurn).not.toHaveProperty("default");
+    }
+  });
+
   it("omitted streaming block resolves to partial mode and blockStreaming=true", () => {
     const resolved = resolveCliqConfig(cfgWith({
       clientId: "id", clientSecret: "s", botId: "b",

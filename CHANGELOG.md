@@ -13,6 +13,11 @@ publish workflow extracts the matching section as the release notes (see
 
 ### Added
 
+- **Distinct add-only ack reaction (`channels.cliq.ackReactionActiveTurn`) when a DM arrives during an active turn (#407).**
+  - Added `channels.cliq.ackReactionActiveTurn` (unicode or Zomoji shortcode, default `"⏳"`; declared in all four manifest schema blocks without a manifest `default`). When a DM arrives while another DM turn is already active on the same `(accountId, sessionKey, target)` lane (`hadActiveTurn`) and an ack reaction would otherwise be attempted, the plugin posts `ackReactionActiveTurn` instead of `ackReaction` (default `"👀"`). Setting `ackReactionActiveTurn: ""` disables only the overlapping-turn reaction while leaving fresh-turn acks unchanged; setting `ackReaction: ""` disables both.
+  - Preserves all existing ack gates (native message id including the guarded `chat.history.id` lookup, `refreshToken`, `messages.ackReactionScope`, abort, redelivery, catch-up). Add-only: never calls `removeMessageReaction` and never rotates reactions on the first message. Failed or skipped overlapping-turn reactions never fail the turn and never post a second thinking placeholder.
+  - Added value-free `ackClass=fresh|active_turn` to the `[cliq] inbound event` info log line. No new OAuth scope.
+
 - **Opt-in `channels.cliq.streaming.finalDelivery: "new"` to deliver final answers as a new message (#400).**
   - Added `channels.cliq.streaming.finalDelivery` (`"edit"` default | `"new"`; declared in all four manifest schema blocks and `account-inspect`).
   - With `"new"`, when a progress or placeholder/partial/block draft exists and the turn ends with a visible final answer, the plugin sends the final answer as a **new** message first and then retires the draft: deleting it when delete succeeds (reusing `deleteProgressDraft` / `clearProgressDraft` and #352's per-chat refusal cache), or falling back to editing it to a short quiet closing line (`✓`).

@@ -594,6 +594,15 @@ export interface CliqChannelConfig {
    */
   ackReaction?: string;
   /**
+   * Emoji (unicode or Zomoji shortcode) added as an add-only acknowledgement
+   * reaction instead of {@link ackReaction} when a DM arrives while another
+   * DM turn is already active on the same conversation lane (issue #407).
+   * Defaults to {@link DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN} (`"⏳"`). Set to
+   * `""` to disable only the overlapping-turn reaction while leaving fresh-turn
+   * acks unchanged.
+   */
+  ackReactionActiveTurn?: string;
+  /**
    * Opt-in bounded diagnostic capture of redacted inbound webhook payloads
    * (`channels.cliq.debugCapturePayloads`, issue #392). Disabled by default;
    * requires both `enabled: true` and `maxEvents` (1..20) and auto-disables
@@ -819,6 +828,8 @@ export type CliqThinkingConfig = {
 /** Default placeholder text posted when `thinking.mode === "placeholder"`. */
 /** Default instant-acknowledgement reaction emoji (issue #390). */
 export const DEFAULT_CLIQ_ACK_REACTION = "👀";
+/** Default ack-reaction emoji for a DM arriving during an active turn (issue #407). */
+export const DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN = "⏳";
 export const DEFAULT_CLIQ_THINKING_TEXT = "💭 …";
 
 /** Default title for a `thinking.mode === "card"` status card ("generating" phase). */
@@ -1050,6 +1061,13 @@ export interface ResolvedCliqAccount {
    */
   ackReaction?: string;
   /**
+   * Resolved ack-reaction emoji for overlapping DMs arriving during an active
+   * turn (`channels.cliq.ackReactionActiveTurn`, issue #407). Defaults to
+   * {@link DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN}; `""` disables only the
+   * overlapping-turn reaction.
+   */
+  ackReactionActiveTurn?: string;
+  /**
    * Normalized opt-in diagnostic capture config (`channels.cliq.debugCapturePayloads`),
    * or `undefined` when disabled or invalid (fail-closed, issue #392).
    */
@@ -1193,6 +1211,10 @@ export function resolveCliqConfig(
       typeof section?.ackReaction === "string"
         ? section.ackReaction.trim()
         : DEFAULT_CLIQ_ACK_REACTION,
+    ackReactionActiveTurn:
+      typeof section?.ackReactionActiveTurn === "string"
+        ? section.ackReactionActiveTurn.trim()
+        : DEFAULT_CLIQ_ACK_REACTION_ACTIVE_TURN,
     debugCapturePayloads: normalizeCliqDebugCaptureConfig(section?.debugCapturePayloads),
     thinking: {
       mode: section?.thinking?.mode === "off"
