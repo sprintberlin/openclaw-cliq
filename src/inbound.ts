@@ -381,40 +381,46 @@ export interface CliqWebhookPayload {
    * "bot_added", etc.) and `data` (which holds `message` among other event fields).
    */
   operation?: string;
-  data?: {
-    comment?: string;
-    message?:
-      | string
-      | {
-          text?: string;
-          comment?: string;
-          id?: string;
-          time?: string;
-          type?: string;
-          message_type?: string;
-          rte?: unknown;
-          content?: CliqMessageContent | string;
-          description?: string;
-          reply_to?: string | Record<string, unknown>;
-          parent?: Record<string, unknown>;
-          parent_message?: Record<string, unknown>;
-          quoted?: Record<string, unknown>;
-          quoted_message?: Record<string, unknown>;
-          reply_to_message?: Record<string, unknown>;
-          revision?: string | number;
-          is_edited?: boolean;
-          edited?: boolean;
-          isEdited?: boolean;
-          attachments?: unknown;
-          file?: unknown;
-        };
-    [key: string]: unknown;
-  };
+  data?:
+    | string
+    | {
+        comment?: string;
+        message?:
+          | string
+          | {
+              text?: string;
+              comment?: string;
+              id?: string;
+              time?: string;
+              type?: string;
+              message_type?: string;
+              rte?: unknown;
+              content?: CliqMessageContent | string;
+              description?: string;
+              reply_to?: string | Record<string, unknown>;
+              parent?: Record<string, unknown>;
+              parent_message?: Record<string, unknown>;
+              quoted?: Record<string, unknown>;
+              quoted_message?: Record<string, unknown>;
+              reply_to_message?: Record<string, unknown>;
+              revision?: string | number;
+              is_edited?: boolean;
+              edited?: boolean;
+              isEdited?: boolean;
+              attachments?: unknown;
+              file?: unknown;
+            };
+        [key: string]: unknown;
+      };
   params?: {
     message?: {
       text?: string;
+      comment?: string;
       id?: string;
       time?: string;
+      content?: CliqMessageContent | string;
+      attachments?: unknown;
+      file?: unknown;
       reply_to?: string | Record<string, unknown>;
       parent?: Record<string, unknown>;
       parent_message?: Record<string, unknown>;
@@ -422,6 +428,10 @@ export interface CliqWebhookPayload {
       quoted_message?: Record<string, unknown>;
       reply_to_message?: Record<string, unknown>;
     };
+    message_details?: CliqWebhookPayload["message_details"];
+    data?: CliqWebhookPayload["data"];
+    comment?: string;
+    time?: string | number;
     user?: { id?: string; name?: string };
     channel?: { id?: string; name?: string; unique_name?: string };
     chat?: {
@@ -661,6 +671,25 @@ function readMessageComment(value: unknown): string {
   return readNonEmptyString(content?.comment) || readNonEmptyString(obj.comment);
 }
 
+function readCaptionFromPayload(params: {
+  payload: CliqWebhookPayload;
+  messageObject?: Record<string, unknown>;
+  content?: Record<string, unknown>;
+  messageContent?: Record<string, unknown>;
+  dataObj?: Record<string, unknown>;
+  messageDetailsObj?: Record<string, unknown>;
+}): string {
+  return (
+    readNonEmptyString(params.content?.comment) ||
+    readNonEmptyString(params.messageContent?.comment) ||
+    readNonEmptyString(params.messageObject?.comment) ||
+    readNonEmptyString(params.payload.comment) ||
+    readNonEmptyString(params.dataObj?.comment) ||
+    readMessageComment(params.dataObj?.message) ||
+    readMessageComment(params.messageDetailsObj?.message)
+  );
+}
+
 /**
  * Extract plaintext and identity from the only two evidence-backed payload
  * shapes: a bot handler's string `message`, or an object-form message record.
@@ -713,17 +742,15 @@ function extractMessageText(
   // documented caption locations so the agent sees what the user said
   // alongside the attachment across every handler.
   if (!text) {
-    const dataObj =
-      payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
-        ? payload.data
-        : undefined;
-    text =
-      readNonEmptyString(content?.comment) ||
-      readNonEmptyString(messageObject?.comment) ||
-      readNonEmptyString(payload.comment) ||
-      readNonEmptyString(dataObj?.comment) ||
-      readMessageComment(dataObj?.message) ||
-      readMessageComment(messageDetailsObj?.message);
+    const dataObj = parseJsonObjectIfString(payload.data);
+    text = readCaptionFromPayload({
+      payload,
+      messageObject,
+      content,
+      messageContent,
+      dataObj,
+      messageDetailsObj,
+    });
   }
   return { text, messageId, time, type, richText, revision, isEdited };
 }
@@ -747,12 +774,19 @@ function extractMessageAttachments(
   messageDetailsObj?: Record<string, unknown>,
 ): CliqInboundAttachment[] {
   const out: CliqInboundAttachment[] = [];
+  const hasStructuredIdentity = (attachment: CliqInboundAttachment): boolean =>
+    Boolean(attachment.fileId || attachment.downloadUrl || attachment.bytes);
   const append = (attachments: CliqInboundAttachment[]) => {
     for (const attachment of attachments) {
+      const normalizedName = attachment.fileName?.trim();
       const duplicate = out.some(
         (existing) =>
           (attachment.fileId && existing.fileId === attachment.fileId) ||
-          (attachment.downloadUrl && existing.downloadUrl === attachment.downloadUrl),
+          (attachment.downloadUrl && existing.downloadUrl === attachment.downloadUrl) ||
+          (!hasStructuredIdentity(attachment) &&
+            hasStructuredIdentity(existing) &&
+            normalizedName &&
+            existing.fileName?.trim() === normalizedName),
       );
       if (!duplicate) out.push(attachment);
     }
@@ -761,25 +795,55 @@ function extractMessageAttachments(
     payload.message && typeof payload.message === "object" && !Array.isArray(payload.message)
       ? payload.message
       : undefined;
+  const dataObj = parseJsonObjectIfString(payload.data);
+  const dataMessageObj = parseJsonObjectIfString(dataObj?.message);
+  const detailsMessageObj = parseJsonObjectIfString(messageDetailsObj?.message);
+  const messageContent = messageObject ? parseJsonObjectIfString(messageObject.content) : undefined;
+  const dataMessageContent = dataMessageObj ? parseJsonObjectIfString(dataMessageObj.content) : undefined;
+  const detailsMessageContent = detailsMessageObj ? parseJsonObjectIfString(detailsMessageObj.content) : undefined;
   const content =
     parseJsonObjectIfString(payload.content) ??
-    (messageObject ? parseJsonObjectIfString(messageObject.content) : undefined);
-  const dataObj =
-    payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
-      ? payload.data
-      : undefined;
+    messageContent ??
+    dataMessageContent ??
+    detailsMessageContent;
   const caption =
-    readNonEmptyString(content?.comment) ||
-    readNonEmptyString(messageObject?.comment) ||
-    readNonEmptyString(payload.comment) ||
-    readNonEmptyString(dataObj?.comment) ||
-    readMessageComment(dataObj?.message) ||
-    readMessageComment(messageDetailsObj?.message) ||
-    undefined;
+    readCaptionFromPayload({
+      payload,
+      messageObject,
+      content,
+      messageContent,
+      dataObj,
+      messageDetailsObj,
+    }) || undefined;
   append(normalizeCliqAttachments(content, caption));
+  if (messageContent && messageContent !== content) {
+    append(normalizeCliqAttachments(messageContent, caption));
+  }
   append(normalizeCliqAttachments(messageObject?.attachments, caption));
   if (typeof messageObject?.file !== "string") {
     append(normalizeCliqAttachments(messageObject?.file, caption));
+  }
+  // Check structured attachment descriptors on `data.message` and
+  // `message_details.message` before bare top-level `attachments` names so
+  // Mention handlers (which omit `attachments`) and Message handlers with
+  // stringified/name-only top-level arrays keep the full file id + caption.
+  if (dataMessageObj) {
+    if (dataMessageContent && dataMessageContent !== content) {
+      append(normalizeCliqAttachments(dataMessageContent, caption));
+    }
+    append(normalizeCliqAttachments(dataMessageObj.attachments, caption));
+    if (typeof dataMessageObj.file !== "string") {
+      append(normalizeCliqAttachments(dataMessageObj.file, caption));
+    }
+  }
+  if (detailsMessageObj) {
+    if (detailsMessageContent && detailsMessageContent !== content) {
+      append(normalizeCliqAttachments(detailsMessageContent, caption));
+    }
+    append(normalizeCliqAttachments(detailsMessageObj.attachments, caption));
+    if (typeof detailsMessageObj.file !== "string") {
+      append(normalizeCliqAttachments(detailsMessageObj.file, caption));
+    }
   }
   if (typeof payload.file !== "string") {
     append(normalizeCliqAttachments(payload.file, caption));
@@ -941,6 +1005,10 @@ export function parseCliqWebhookPayload(
     payload = {
       ...payload,
       message: payload.params.message ?? payload.message,
+      message_details: payload.params.message_details ?? payload.message_details,
+      data: payload.params.data ?? payload.data,
+      comment: payload.params.comment ?? payload.comment,
+      time: payload.params.time ?? payload.time,
       user: payload.params.user ?? payload.user,
       channel: payload.params.channel ?? payload.channel,
       chat: payload.params.chat ?? payload.chat,
@@ -958,12 +1026,18 @@ export function parseCliqWebhookPayload(
   }
 
   // Stringified-object message normalization (issue #315): a Deluge v6
-  // participation_handler can deliver `message` / `data.message` as a JSON
-  // STRING (e.g. "{\"text\": …}") instead of a Map. Left as a string, the
-  // agent receives raw JSON as the body and attachments inside the object
-  // (voice notes) are dropped. Parse a string that starts with "{" back into
-  // an object — independently on the top level and on `data` — before the
-  // participation unwrapping below. Non-JSON strings are left untouched.
+  // participation_handler can deliver `message`, `data`, or `data.message` as
+  // a JSON STRING (e.g. "{\"text\": …}") instead of a Map. Left as a string,
+  // the agent receives raw JSON as the body and attachments inside the object
+  // (voice notes / images) are dropped. Parse a string that starts with "{"
+  // back into an object — independently on the top level and on `data` —
+  // before the participation unwrapping below. Non-JSON strings are left untouched.
+  if (typeof payload.data === "string" && payload.data.trimStart().startsWith("{")) {
+    const parsedData = parseJsonObjectIfString(payload.data);
+    if (parsedData !== undefined) {
+      payload = { ...payload, data: parsedData as CliqWebhookPayload["data"] };
+    }
+  }
   if (typeof payload.message === "string" && payload.message.trimStart().startsWith("{")) {
     const parsedMessage = tryParseStringifiedObject(payload.message);
     if (parsedMessage !== undefined) {
@@ -979,7 +1053,10 @@ export function parseCliqWebhookPayload(
           ...payload,
           data: {
             ...payload.data,
-            message: parsedDataMessage as NonNullable<CliqWebhookPayload["data"]>["message"],
+            message: parsedDataMessage as Extract<
+              NonNullable<CliqWebhookPayload["data"]>,
+              Record<string, unknown>
+            >["message"],
           },
         };
       }

@@ -313,12 +313,15 @@ export function isCliqMediaPlaceholderText(
   const first = attachments[0]!;
   if (first.fileId || first.downloadUrl || first.bytes) {
     const kind = first.mimeType?.split("/")[0]?.toLowerCase();
-    const expected = kind ? `<media:${kind}>` : "<media>";
-    return trimmed === expected;
+    const expectedMedia = kind ? `<media:${kind}>` : "<media>";
+    if (trimmed === expectedMedia) return true;
   }
+  // Also match the pre-merge `<file: name>` / `<file>` placeholder: index.ts
+  // merges multipart `bytes` and `mimeType` onto `parsed.attachments` AFTER
+  // `parseCliqWebhookPayload` has already synthesized `<file: name>`.
   const name = first.fileName?.trim();
-  const expected = name ? `<file: ${name}>` : "<file>";
-  return trimmed === expected;
+  const expectedFile = name ? `<file: ${name}>` : "<file>";
+  return trimmed === expectedFile;
 }
 
 /**

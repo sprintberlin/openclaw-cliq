@@ -658,15 +658,22 @@ export default defineChannelPluginEntry({
               .filter((attachment) => attachment.fileName)
               .map((attachment) => [attachment.fileName!, attachment]),
           );
-          parsed.attachments = parsed.attachments.map((attachment) =>
-            attachment.fileName && byName.has(attachment.fileName)
-              ? {
-                  ...attachment,
-                  ...byName.get(attachment.fileName),
-                  fileName: attachment.fileName,
-                }
-              : attachment,
-          );
+          parsed.attachments = parsed.attachments.map((attachment) => {
+            const multipart = attachment.fileName ? byName.get(attachment.fileName) : undefined;
+            if (!multipart) return attachment;
+            return {
+              ...attachment,
+              ...multipart,
+              fileId: multipart.fileId ?? attachment.fileId,
+              downloadUrl: multipart.downloadUrl ?? attachment.downloadUrl,
+              mimeType:
+                multipart.mimeType && multipart.mimeType !== "application/octet-stream"
+                  ? multipart.mimeType
+                  : (attachment.mimeType ?? multipart.mimeType),
+              caption: multipart.caption ?? attachment.caption,
+              fileName: attachment.fileName,
+            };
+          });
           const existingNames = new Set(
             parsed.attachments.map((attachment) => attachment.fileName).filter(Boolean),
           );
