@@ -2,6 +2,8 @@ import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 import type { CliqChatMessageRef, CliqClient } from "./client.js";
 import type { CliqInboundAttachment } from "./attachment-normalization.js";
 import { DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES, formatCliqMediaMb } from "./media-limits.js";
+import { parseCliqEpochMs } from "./inbound-history-id.js";
+import { reportCliqHistoryReadError } from "./inbound-quote.js";
 
 /**
  * A parsed inbound file attachment (image / file / voice) extracted from a
@@ -281,4 +283,150 @@ export async function resolveInboundAttachmentFileIds(params: {
       mimeType: a.mimeType ?? ref?.file?.type,
     };
   });
+}
+
+const CAPTION_HISTORY_ID_WINDOW_MS = 1_500;
+const CAPTION_HISTORY_FALLBACK_WINDOW_MS = 120_000;
+
+/**
+ * True when `text` is a name-only `<file>` / `<file: name>` placeholder
+ * synthesized because the attachment carried no downloadable id or caption.
+ */
+export function isCliqNameOnlyFilePlaceholder(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed === "<file>" || /^<file: [^>\n]+>$/.test(trimmed);
+}
+
+/**
+ * True when `text` is empty or matches the exact media/file placeholder
+ * `parseCliqWebhookPayload` synthesizes for a caption-less attachment.
+ * Matching only the generated placeholder prevents unnecessary history reads
+ * on messages that already carry user-supplied caption text.
+ */
+export function isCliqMediaPlaceholderText(
+  text: string,
+  attachments: CliqInboundAttachment[],
+): boolean {
+  if (attachments.length === 0) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  const first = attachments[0]!;
+  if (first.fileId || first.downloadUrl || first.bytes) {
+    const kind = first.mimeType?.split("/")[0]?.toLowerCase();
+    const expected = kind ? `<media:${kind}>` : "<media>";
+    return trimmed === expected;
+  }
+  const name = first.fileName?.trim();
+  const expected = name ? `<file: ${name}>` : "<file>";
+  return trimmed === expected;
+}
+
+/**
+ * Best-effort recover a missing attachment caption from
+ * `GET /api/v2/chats/{chatId}/messages` when history-read recovery is enabled
+ * (issue #412).
+ *
+ * Matching is fail-closed:
+ *   1. Native Cliq `messageId` (exact match, matching `senderId` when known).
+ *   2. Unique `file.id` match across the recent window.
+ *   3. Unique `file.name` + `senderId` + timestamp match within the window.
+ *
+ * Any ambiguity, missing field, or fetch error returns `undefined` without
+ * breaking the turn.
+ */
+export async function resolveCliqCaptionFromHistory(params: {
+  client: {
+    listChatMessages: (
+      chatId: string,
+      opts?: { limit?: number },
+    ) => Promise<CliqChatMessageRef[]>;
+  };
+  chatId?: string;
+  messageId?: string;
+  senderId?: string;
+  timestamp?: string;
+  messageDetailsTimeMs?: number;
+  attachments: CliqInboundAttachment[];
+  recentMessagesLimit?: number;
+  onError?: (err: unknown, info: { kind: string }) => void;
+}): Promise<string | undefined> {
+  const chatId = params.chatId?.trim();
+  if (!chatId || params.attachments.length === 0) return undefined;
+
+  const incomingId = params.messageId?.trim();
+  const nativeId =
+    incomingId && !/^(?:evt|syn):/.test(incomingId) ? incomingId : undefined;
+  const liveSender = params.senderId?.trim() || undefined;
+  const anchorMs =
+    typeof params.messageDetailsTimeMs === "number" &&
+    Number.isFinite(params.messageDetailsTimeMs)
+      ? params.messageDetailsTimeMs
+      : parseCliqEpochMs(params.timestamp);
+  const fileIds = new Set(
+    params.attachments
+      .map((a) => a.fileId?.trim())
+      .filter((v): v is string => Boolean(v)),
+  );
+  const fileNames = new Set(
+    params.attachments
+      .map((a) => a.fileName?.trim())
+      .filter((v): v is string => Boolean(v)),
+  );
+  if (
+    !nativeId &&
+    fileIds.size === 0 &&
+    (fileNames.size === 0 || !liveSender || anchorMs === undefined)
+  ) {
+    return undefined;
+  }
+
+  let messages: CliqChatMessageRef[];
+  try {
+    messages = await params.client.listChatMessages(chatId, {
+      limit: params.recentMessagesLimit ?? 50,
+    });
+  } catch (err) {
+    reportCliqHistoryReadError(err, { kind: "inbound-caption-fetch" }, params.onError);
+    return undefined;
+  }
+
+  if (nativeId) {
+    const match = messages.find((m) => {
+      if (m.messageId !== nativeId) return false;
+      if (liveSender && m.senderId && m.senderId.trim() !== liveSender) return false;
+      return true;
+    });
+    const caption = match?.text?.trim();
+    return caption || undefined;
+  }
+
+  if (fileIds.size > 0) {
+    const idMatches = messages.filter((m) => {
+      const mFileId = m.file?.id?.trim();
+      if (!mFileId || !fileIds.has(mFileId)) return false;
+      if (liveSender && m.senderId && m.senderId.trim() !== liveSender) return false;
+      return true;
+    });
+    if (idMatches.length === 1) {
+      return idMatches[0]?.text?.trim() || undefined;
+    }
+    return undefined;
+  }
+
+  const windowMs =
+    typeof params.messageDetailsTimeMs === "number" &&
+    Number.isFinite(params.messageDetailsTimeMs)
+      ? CAPTION_HISTORY_ID_WINDOW_MS
+      : CAPTION_HISTORY_FALLBACK_WINDOW_MS;
+  const nameMatches = messages.filter((m) => {
+    const mFileName = m.file?.name?.trim();
+    if (!mFileName || !fileNames.has(mFileName)) return false;
+    if (m.senderId?.trim() !== liveSender) return false;
+    const entryMs = parseCliqEpochMs(m.timestamp);
+    return entryMs !== undefined && Math.abs(entryMs - anchorMs!) <= windowMs;
+  });
+  if (nameMatches.length === 1) {
+    return nameMatches[0]?.text?.trim() || undefined;
+  }
+  return undefined;
 }

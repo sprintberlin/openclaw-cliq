@@ -110,6 +110,7 @@ const CLIQ_HISTORY_READ_ERROR_KINDS: ReadonlySet<string> = new Set([
   "reply-to-fetch",
   "inbound-forward-fetch",
   "inbound-media-fileid-fetch",
+  "inbound-caption-fetch",
   "inbound-catchup-history-fetch",
   "ack-reaction-history-id",
 ]);

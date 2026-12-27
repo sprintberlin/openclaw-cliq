@@ -331,12 +331,44 @@ describe("CliqClient.listChatMessages — recent chat messages (edit-recovery)",
     expect(refs).toHaveLength(1);
     expect(refs[0].chatId).toBe("CT_request_chat");
     expect(refs[0].messageId).toBe("1783502114151_267378657650");
+    expect(refs[0].text).toBe("siehst du das Bild hier?");
     expect(refs[0].file).toEqual({
       id: "a_01016700908717835021141080_1_20098818989",
       name: "2020_03.png",
       type: "image/png",
       downloadUrl: undefined,
     });
+  });
+
+  it("extracts a top-level comment on attachment history entries (#412)", async () => {
+    const { CliqClient } = await import("./client.js");
+    installFetch({
+      messagesBody: {
+        data: [
+          {
+            id: "1783502114152_1",
+            type: "attachment",
+            sender: { id: "u-1" },
+            comment: "top-level attachment caption",
+            file: { id: "f-top", name: "photo.png", type: "image/png" },
+          },
+        ],
+      },
+    });
+    const client = new CliqClient(
+      "id",
+      "secret",
+      "bot",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "refresh-tok",
+    );
+    const refs = await client.listChatMessages("CT_request_chat");
+    expect(refs).toHaveLength(1);
+    expect(refs[0].text).toBe("top-level attachment caption");
+    expect(refs[0].file?.id).toBe("f-top");
   });
 
   it("parses nested history file ids and download URLs for voice-message variants", async () => {

@@ -19,7 +19,9 @@ vi.mock("openclaw/plugin-sdk/media-store", () => ({
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
+  isCliqMediaPlaceholderText,
   prepareInboundMedia,
+  resolveCliqCaptionFromHistory,
   resolveInboundAttachmentFileIds,
   mediaKindFromMime,
   type CliqInboundAttachment,
@@ -471,5 +473,138 @@ describe("resolveInboundAttachmentFileIds (issue #84)", () => {
       canReadChatMessages: true,
     });
     expect(out[0].fileId).toBeUndefined();
+  });
+});
+
+describe("isCliqMediaPlaceholderText and resolveCliqCaptionFromHistory (issue #412)", () => {
+  it("matches only synthesized placeholders for the first attachment", () => {
+    expect(
+      isCliqMediaPlaceholderText("<media:image>", [
+        { fileId: "f1", fileName: "a.png", mimeType: "image/png" },
+      ]),
+    ).toBe(true);
+    expect(
+      isCliqMediaPlaceholderText("<media>", [
+        { fileId: "f1", fileName: "a.bin" },
+      ]),
+    ).toBe(true);
+    expect(
+      isCliqMediaPlaceholderText("<file: a.png>", [{ fileName: "a.png" }]),
+    ).toBe(true);
+    expect(
+      isCliqMediaPlaceholderText("real caption", [
+        { fileId: "f1", fileName: "a.png", mimeType: "image/png" },
+      ]),
+    ).toBe(false);
+    expect(isCliqMediaPlaceholderText("<media:image>", [])).toBe(false);
+  });
+
+  it("recovers caption by exact native message id and checks senderId", async () => {
+    const listChatMessages = vi.fn(async () => [
+      {
+        messageId: "1734868800000_9",
+        chatId: "CT_c",
+        senderId: "u-1",
+        text: "Exact id caption",
+      },
+    ]);
+    await expect(
+      resolveCliqCaptionFromHistory({
+        client: { listChatMessages },
+        chatId: "CT_c",
+        messageId: "1734868800000_9",
+        senderId: "u-1",
+        attachments: [{ fileId: "f1", mimeType: "image/png" }],
+      }),
+    ).resolves.toBe("Exact id caption");
+
+    await expect(
+      resolveCliqCaptionFromHistory({
+        client: { listChatMessages },
+        chatId: "CT_c",
+        messageId: "1734868800000_9",
+        senderId: "u-other",
+        attachments: [{ fileId: "f1", mimeType: "image/png" }],
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("recovers caption by unique file.id when message id is synthetic", async () => {
+    const listChatMessages = vi.fn(async () => [
+      {
+        messageId: "m-1",
+        chatId: "CT_c",
+        senderId: "u-1",
+        text: "Caption via file id",
+        file: { id: "f-unique", name: "photo.png", type: "image/png" },
+      },
+    ]);
+    await expect(
+      resolveCliqCaptionFromHistory({
+        client: { listChatMessages },
+        chatId: "CT_c",
+        messageId: "evt:123",
+        senderId: "u-1",
+        attachments: [{ fileId: "f-unique", fileName: "photo.png", mimeType: "image/png" }],
+      }),
+    ).resolves.toBe("Caption via file id");
+  });
+
+  it("fails closed when multiple history entries share a file.id", async () => {
+    const listChatMessages = vi.fn(async () => [
+      { messageId: "m-1", chatId: "CT_c", senderId: "u-1", text: "one", file: { id: "f-dup" } },
+      { messageId: "m-2", chatId: "CT_c", senderId: "u-1", text: "two", file: { id: "f-dup" } },
+    ]);
+    await expect(
+      resolveCliqCaptionFromHistory({
+        client: { listChatMessages },
+        chatId: "CT_c",
+        messageId: "evt:dup",
+        senderId: "u-1",
+        attachments: [{ fileId: "f-dup", mimeType: "image/png" }],
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("recovers caption by unique file.name + senderId + timestamp window", async () => {
+    const listChatMessages = vi.fn(async () => [
+      {
+        messageId: "m-1",
+        chatId: "CT_c",
+        senderId: "u-1",
+        timestamp: "2026-12-27T18:00:01.000Z",
+        text: "Name match caption",
+        file: { name: "photo.png", type: "image/png" },
+      },
+    ]);
+    await expect(
+      resolveCliqCaptionFromHistory({
+        client: { listChatMessages },
+        chatId: "CT_c",
+        messageId: "syn:abc",
+        senderId: "u-1",
+        timestamp: "2026-12-27T18:00:00.000Z",
+        attachments: [{ fileName: "photo.png" }],
+      }),
+    ).resolves.toBe("Name match caption");
+  });
+
+  it("reports inbound-caption-fetch and degrades to undefined on history error", async () => {
+    const onError = vi.fn();
+    const listChatMessages = vi.fn(async () => {
+      throw new Error("history boom");
+    });
+    await expect(
+      resolveCliqCaptionFromHistory({
+        client: { listChatMessages },
+        chatId: "CT_c",
+        messageId: "1734868800000_9",
+        senderId: "u-1",
+        attachments: [{ fileId: "f1", mimeType: "image/png" }],
+        onError,
+      }),
+    ).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[1]).toEqual({ kind: "inbound-caption-fetch" });
   });
 });

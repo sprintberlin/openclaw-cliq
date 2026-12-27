@@ -1864,6 +1864,7 @@ function parseCliqChatMessages(data: unknown, fallbackChatId?: string, strict = 
       (typeof rec.text === "string" && rec.text.trim()) ||
       (typeof contentForText?.text === "string" && contentForText.text.trim()) ||
       (typeof contentForText?.comment === "string" && contentForText.comment.trim()) ||
+      (typeof rec.comment === "string" && rec.comment.trim()) ||
       undefined;
     const text = rawText || undefined;
     const sender = rec.sender && typeof rec.sender === "object" && !Array.isArray(rec.sender)
