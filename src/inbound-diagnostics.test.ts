@@ -289,6 +289,7 @@ describe("resolveCliqAckReactionDecision & formatCliqInboundEventDiag (#392)", (
       });
       expect(infos).toHaveLength(1);
       expect(infos[0]).toContain("ack=sent");
+      expect(infos[0]).toContain("ackClass=fresh");
       expect(infos[0]).not.toContain("ackSkip=");
       expect(infos[0]).not.toContain("native-secret-msg");
     } finally {
@@ -356,7 +357,7 @@ describe("resolveCliqAckReactionDecision & formatCliqInboundEventDiag (#392)", (
     }
   });
 
-  it("sanitizes unsafe handler/schema strings in formatCliqInboundEventDiag", () => {
+  it("sanitizes unsafe handler/schema/ackClass strings in formatCliqInboundEventDiag", () => {
     const line = formatCliqInboundEventDiag({
       handler: "bad handler with secret",
       handlerSchema: "unsupported",
@@ -364,6 +365,7 @@ describe("resolveCliqAckReactionDecision & formatCliqInboundEventDiag (#392)", (
       chatType: "dm",
       nativeMessageIdSource: "bogus-value",
       hasNativeId: false,
+      ackClass: "bogus-class" as never,
       ack: { status: "failed" },
     });
     expect(line).toContain("handler=unknown");
@@ -371,6 +373,16 @@ describe("resolveCliqAckReactionDecision & formatCliqInboundEventDiag (#392)", (
     expect(line).toContain("nativeMessageIdSource=none");
     expect(line).not.toContain("secret");
     expect(line).not.toContain("bogus-value");
+    expect(line).not.toContain("ackClass=");
+
+    const activeLine = formatCliqInboundEventDiag({
+      handler: "message",
+      chatType: "dm",
+      hasNativeId: true,
+      ackClass: "active_turn",
+      ack: { status: "sent" },
+    });
+    expect(activeLine).toContain("ack=sent ackClass=active_turn");
   });
 });
 

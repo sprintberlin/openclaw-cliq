@@ -61,6 +61,17 @@ export interface CliqMessageDetailsDiagnostics {
   messageKeys: string[];
 }
 
+export const CLIQ_ACK_REACTION_CLASSES = [
+  "fresh",
+  "active_turn",
+] as const;
+
+export type CliqAckReactionClass = (typeof CLIQ_ACK_REACTION_CLASSES)[number];
+
+const ACK_REACTION_CLASS_SET: ReadonlySet<string> = new Set(
+  CLIQ_ACK_REACTION_CLASSES,
+);
+
 export type CliqAckReactionSkipReason =
   | "emoji_empty"
   | "abort"
@@ -184,6 +195,13 @@ function safeHistoryRejectReason(raw: string | undefined): string | undefined {
   return undefined;
 }
 
+function safeAckClass(raw: string | undefined): string | undefined {
+  if (raw && ACK_REACTION_CLASS_SET.has(raw)) {
+    return raw;
+  }
+  return undefined;
+}
+
 function formatKeyList(keys: readonly string[] | undefined): string {
   if (!keys || keys.length === 0) return "none";
   return keys.map(sanitizeDiagKeyName).join(",");
@@ -203,6 +221,7 @@ export function formatCliqInboundEventDiag(params: {
   hasNativeId: boolean;
   messageDetails?: CliqMessageDetailsDiagnostics;
   historyId?: CliqHistoryIdDiagnostics;
+  ackClass?: CliqAckReactionClass;
   ack: CliqAckReactionOutcome;
 }): string {
   const details = params.messageDetails ?? {
@@ -235,6 +254,10 @@ export function formatCliqInboundEventDiag(params: {
   parts.push(`ack=${params.ack.status}`);
   if (params.ack.status === "skipped") {
     parts.push(`ackSkip=${params.ack.reason}`);
+  }
+  const ackClass = safeAckClass(params.ackClass);
+  if (ackClass) {
+    parts.push(`ackClass=${ackClass}`);
   }
   return `${CLIQ_INBOUND_EVENT_LOG_PREFIX}: ${parts.join(" ")}`;
 }
