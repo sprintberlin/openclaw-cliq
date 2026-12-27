@@ -9815,3 +9815,334 @@ describe("captioned image payloads across handlers (issue #412)", () => {
     expect(capturedCtx?.Body).toBe("<media:image>");
   });
 });
+
+describe("remaining inbound media caption and attachment shapes (issue #413)", () => {
+  const channelChat = {
+    id: "CT_channel_413",
+    type: "channel",
+    chat_type: "channel",
+    channel_unique_name: "always-on",
+    title: "#AlwaysOn",
+  };
+  const dmChat = { id: "CT_dm_413", type: "single" };
+  const user = { id: "u-413", name: "Alice" };
+  const imageFile = {
+    id: "file-img-413",
+    name: "measure.png",
+    type: "image/png",
+  };
+
+  it("extracts attachment and caption from mention message_details without top-level attachments", () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "mention",
+      handlerSchema: "v7",
+      message: "",
+      message_details: {
+        time: 1734868800000,
+        message: {
+          id: "1734868800000_501",
+          type: "attachment",
+          file: imageFile,
+          comment: "@MyBot measurement is 12.5 cm",
+        },
+      },
+      user,
+      chat: channelChat,
+      eventId: "ev-413-mention-details-only",
+    } as CliqWebhookPayload);
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.handler).toBe("mention");
+    expect(parsed!.isMention).toBe(true);
+    expect(parsed!.text).toBe("@MyBot measurement is 12.5 cm");
+    expect(parsed!.attachments).toEqual([
+      {
+        fileId: "file-img-413",
+        fileName: "measure.png",
+        mimeType: "image/png",
+        caption: "@MyBot measurement is 12.5 cm",
+      },
+    ]);
+  });
+
+  it("keeps caption-less message_details-only mention attachment as <media:image> for history recovery", () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "mention",
+      handlerSchema: "v7",
+      message: "",
+      message_details: JSON.stringify({
+        time: 1734868800000,
+        message: JSON.stringify({
+          id: "1734868800000_502",
+          type: "attachment",
+          file: imageFile,
+        }),
+      }),
+      user,
+      chat: channelChat,
+      eventId: "ev-413-mention-details-nocap",
+    } as CliqWebhookPayload);
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.text).toBe("<media:image>");
+    expect(parsed!.attachments).toEqual([
+      {
+        fileId: "file-img-413",
+        fileName: "measure.png",
+        mimeType: "image/png",
+        caption: undefined,
+      },
+    ]);
+  });
+
+  it("prefers structured message_details.message.file over duplicate bare top-level attachments name", () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "message",
+      handlerSchema: "v7",
+      message: "",
+      attachments: ["measure.png"],
+      message_details: {
+        time: 1734868800000,
+        message: {
+          id: "1734868800000_503",
+          type: "attachment",
+          file: imageFile,
+          comment: "12.5 cm across",
+        },
+      },
+      user,
+      chat: channelChat,
+      eventId: "ev-413-dedupe-bare-name",
+    } as CliqWebhookPayload);
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.text).toBe("12.5 cm across");
+    expect(parsed!.attachments).toEqual([
+      {
+        fileId: "file-img-413",
+        fileName: "measure.png",
+        mimeType: "image/png",
+        caption: "12.5 cm across",
+      },
+    ]);
+  });
+
+  it("extracts attachment and caption from participation data.message when top-level message is empty string", () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "participation",
+      handlerSchema: "v7",
+      operation: "message_sent",
+      message: "",
+      data: {
+        time: 1734868800000,
+        message: {
+          id: "1734868800000_504",
+          type: "attachment",
+          file: imageFile,
+          comment: "Part empty top-level message",
+        },
+      },
+      user,
+      chat: channelChat,
+      eventId: "ev-413-part-empty-msg",
+    } as CliqWebhookPayload);
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.text).toBe("Part empty top-level message");
+    expect(parsed!.attachments).toEqual([
+      {
+        fileId: "file-img-413",
+        fileName: "measure.png",
+        mimeType: "image/png",
+        caption: "Part empty top-level message",
+      },
+    ]);
+  });
+
+  it("decodes stringified participation data objects carrying attachment captions", () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "participation",
+      handlerSchema: "v7",
+      operation: "message_sent",
+      data: JSON.stringify({
+        time: 1734868800000,
+        message: {
+          id: "1734868800000_505",
+          type: "attachment",
+          file: imageFile,
+          comment: "Caption inside stringified data",
+        },
+      }),
+      user,
+      chat: channelChat,
+      eventId: "ev-413-part-string-data",
+    } as CliqWebhookPayload);
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.text).toBe("Caption inside stringified data");
+    expect(parsed!.attachments).toEqual([
+      {
+        fileId: "file-img-413",
+        fileName: "measure.png",
+        mimeType: "image/png",
+        caption: "Caption inside stringified data",
+      },
+    ]);
+  });
+
+  it("does not let payload.content without comment shadow message.content.comment", () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "message",
+      handlerSchema: "v7",
+      content: { file: imageFile },
+      message: {
+        id: "1734868800000_506",
+        type: "file",
+        content: {
+          file: imageFile,
+          comment: "Unshadowed DM caption",
+        },
+      },
+      user,
+      chat: dmChat,
+      eventId: "ev-413-content-shadow",
+    } as CliqWebhookPayload);
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.text).toBe("Unshadowed DM caption");
+    expect(parsed!.attachments).toEqual([
+      {
+        fileId: "file-img-413",
+        fileName: "measure.png",
+        mimeType: "image/png",
+        caption: "Unshadowed DM caption",
+      },
+    ]);
+  });
+
+  it("unwraps params.message_details, params.comment, and params.data", () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "message",
+      params: {
+        message: { id: "1734868800000_507", text: "" },
+        message_details: {
+          time: 1734868800000,
+          message: {
+            id: "1734868800000_507",
+            type: "attachment",
+            file: imageFile,
+            comment: "Caption inside params.message_details",
+          },
+        },
+        user,
+        chat: dmChat,
+        eventId: "ev-413-params-details",
+      },
+    } as CliqWebhookPayload);
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.text).toBe("Caption inside params.message_details");
+    expect(parsed!.attachments).toEqual([
+      {
+        fileId: "file-img-413",
+        fileName: "measure.png",
+        mimeType: "image/png",
+        caption: "Caption inside params.message_details",
+      },
+    ]);
+  });
+
+  it("recovers caption from chat history for a post-merge multipart attachment carrying <file: name> placeholder", async () => {
+    const parsed = parseCliqWebhookPayload({
+      handler: "message",
+      handlerSchema: "v7",
+      message: "",
+      attachments: ["measure.png"],
+      message_details: {
+        time: 1734868800000,
+        message: { id: "1734868800000_508" },
+      },
+      user,
+      chat: channelChat,
+      eventId: "ev-413-multipart-history",
+    } as CliqWebhookPayload)!;
+    expect(parsed.text).toBe("<file: measure.png>");
+    // Simulate index.ts merging multipart file bytes + mimeType after parse.
+    parsed.attachments = [
+      {
+        fileName: "measure.png",
+        mimeType: "image/png",
+        bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+      },
+    ];
+
+    const listChatMessages = vi.fn(async () => [
+      {
+        messageId: "1734868800000_508",
+        chatId: "CT_channel_413",
+        senderId: "u-413",
+        text: "Recovered multipart caption",
+        file: { id: "file-img-508", name: "measure.png", type: "image/png" },
+      },
+    ]);
+    let capturedCtx: Record<string, unknown> | undefined;
+    const runtime: CliqRuntime = {
+      channel: {
+        routing: { resolveAgentRoute: vi.fn(() => ({ agentId: "main", sessionKey: "s-508" })) },
+        session: {
+          resolveStorePath: vi.fn(() => "/tmp/store"),
+          recordInboundSession: vi.fn(),
+        },
+        reply: {
+          resolveEnvelopeFormatOptions: vi.fn(() => ({})),
+          formatAgentEnvelope: vi.fn((p: Record<string, unknown>) => String(p.body ?? "")),
+          finalizeInboundContext: vi.fn((fields: Record<string, unknown>) => {
+            capturedCtx = fields;
+            return fields;
+          }),
+          dispatchReplyWithBufferedBlockDispatcher: vi.fn(async () => ({})),
+        },
+        inbound: {
+          run: vi.fn(async ({ adapter }: { adapter: { ingest: (r: ParsedCliqInbound) => unknown; resolveTurn: (i: unknown, c: unknown, p: unknown) => unknown } }) => {
+            const ingested = adapter.ingest(parsed);
+            adapter.resolveTurn(ingested, "group", {});
+            return {};
+          }),
+        },
+        pairing: {
+          buildPairingReply: vi.fn(() => ""),
+          upsertPairingRequest: vi.fn(async () => ({ code: "0", created: false })),
+        },
+      },
+    };
+    const client = {
+      sendMessage: vi.fn(async () => ({ messageId: "m-out", chatId: "CT_channel_413" })),
+      sendCard: vi.fn(async () => ({ messageId: "m-card", chatId: "CT_channel_413" })),
+      sendMediaMessage: vi.fn(async () => ({ messageId: "m-media", chatId: "CT_channel_413" })),
+      editMessage: vi.fn(async () => ({ messageId: "m-out", chatId: "CT_channel_413" })),
+      resolveChannelChatId: vi.fn(async () => undefined),
+      listChatMessages,
+      deleteMessage: vi.fn(async () => true),
+      downloadAttachment: vi.fn(async () => {
+        throw new Error("should use multipart bytes");
+      }),
+    };
+
+    await dispatchCliqInbound({
+      runtime,
+      cfg: { channels: { cliq: { allowFrom: ["*"] } } } as Parameters<typeof dispatchCliqInbound>[0]["cfg"],
+      account: account({
+        refreshToken: "rt-413",
+        replyContextRecovery: { enabled: true },
+        thinking: { mode: "off", text: "💭 …", animate: "off" },
+      }),
+      parsed,
+      client,
+    });
+
+    expect(listChatMessages).toHaveBeenCalledWith("CT_channel_413", { limit: 50 });
+    expect(capturedCtx?.BodyForAgent).toBe("<file: measure.png>\nRecovered multipart caption");
+    expect(capturedCtx?.MediaType).toBe("image/png");
+    expect(capturedCtx?.MediaPaths).toHaveLength(1);
+  });
+});

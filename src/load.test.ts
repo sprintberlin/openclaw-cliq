@@ -2003,4 +2003,93 @@ describe("history read failure logging over /cliq/webhook (issue #339)", () => {
       ),
     ).toBe(true);
   });
+
+  it("preserves parsed attachment caption/fileId/mimeType when merging multipart bytes on POST /cliq/webhook (#413)", async () => {
+    const dispatched: Array<{ text: string; attachments: unknown[] }> = [];
+    const { webhook, api } = registerCliqPluginForTest();
+    api.config = createCliqTestConfig({
+      clientId: "id",
+      clientSecret: "secret",
+      botId: "bot",
+      botName: "openclaw-bot",
+      webhookSecret: "s3cr3t",
+      dmPolicy: "open",
+      allowFrom: ["*"],
+      groupPolicy: "open",
+      groups: { ops: { requireMention: false } },
+      ackPolicy: "after_dispatch",
+    });
+    api.runtime = createTestRuntimeChannel(async (...args: unknown[]) => {
+      const params = args[0] as {
+        raw?: { text?: string; attachments?: unknown[] };
+      } | undefined;
+      if (params?.raw) {
+        dispatched.push({
+          text: params.raw.text ?? "",
+          attachments: params.raw.attachments ?? [],
+        });
+      }
+      return undefined;
+    });
+
+    const boundary = "cliq413cap";
+    const payload = {
+      handler: "message",
+      handlerSchema: "v7",
+      message: "",
+      eventId: "20261227230000-413000000001",
+      message_details: {
+        time: 1734868800000,
+        message: {
+          id: "1734868800000_413",
+          type: "attachment",
+          comment: "Measured 12.5 cm",
+          file: { id: "file-413", name: "photo.png", type: "image/png" },
+        },
+      },
+      user: { id: "u-413", name: "Alice" },
+      chat: { id: "CT_channel_413", type: "channel", channel_unique_name: "ops" },
+    };
+    const multipartBody = Buffer.concat([
+      Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="payload"\r\n` +
+          `Content-Type: application/json\r\n\r\n` +
+          `${JSON.stringify(payload)}\r\n` +
+          `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="attachments"; filename="photo.png"\r\n` +
+          `Content-Type: application/octet-stream\r\n\r\n`,
+      ),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+
+    const { EventEmitter } = await import("node:events");
+    const req = Object.assign(new EventEmitter(), {
+      method: "POST",
+      headers: {
+        "x-cliq-webhook-secret": "s3cr3t",
+        "content-type": `multipart/form-data; boundary=${boundary}`,
+      },
+      destroy: () => {},
+    });
+    queueMicrotask(() => {
+      req.emit("data", multipartBody);
+      req.emit("end");
+    });
+
+    const res = createMockServerResponse();
+    await webhook.handler(req as unknown as any, res as unknown as any);
+
+    expect(res.statusCode).toBe(200);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]!.text).toBe("Measured 12.5 cm");
+    expect(dispatched[0]!.attachments).toHaveLength(1);
+    const att = dispatched[0]!.attachments[0] as Record<string, unknown>;
+    expect(att.fileId).toBe("file-413");
+    expect(att.fileName).toBe("photo.png");
+    expect(att.mimeType).toBe("image/png");
+    expect(att.caption).toBe("Measured 12.5 cm");
+    expect(att.bytes).toBeInstanceOf(Uint8Array);
+  });
 });

@@ -491,6 +491,23 @@ describe("isCliqMediaPlaceholderText and resolveCliqCaptionFromHistory (issue #4
     expect(
       isCliqMediaPlaceholderText("<file: a.png>", [{ fileName: "a.png" }]),
     ).toBe(true);
+    // Post-merge multipart shape: parseCliqWebhookPayload emitted `<file: a.png>`
+    // before index.ts merged `bytes` and `mimeType` onto the attachment.
+    expect(
+      isCliqMediaPlaceholderText("<file: a.png>", [
+        { fileName: "a.png", mimeType: "image/png", bytes: new Uint8Array([1, 2, 3]) },
+      ]),
+    ).toBe(true);
+    expect(
+      isCliqMediaPlaceholderText("<file>", [
+        { mimeType: "image/png", bytes: new Uint8Array([1, 2, 3]) },
+      ]),
+    ).toBe(true);
+    expect(
+      isCliqMediaPlaceholderText("<file: a.png>\nreal caption", [
+        { fileName: "a.png", mimeType: "image/png", bytes: new Uint8Array([1, 2, 3]) },
+      ]),
+    ).toBe(false);
     expect(
       isCliqMediaPlaceholderText("real caption", [
         { fileId: "f1", fileName: "a.png", mimeType: "image/png" },
