@@ -1168,6 +1168,10 @@ export const cliqSetupWizard: ChannelSetupWizard = {
       "the bot to named channels (unique names from `openclaw directory`). Open",
       "lets any channel the bot is in mention it. This does not verify Zoho",
       "organization membership; the webhook secret is the trust boundary.",
+      "In always-on channels (requireMention: false), unmentioned native slash",
+      "commands such as /new default to \"allowlist\" when allowFrom lists explicit",
+      "user ids (not \"*\"), and to \"off\" otherwise (requiring an @mention or",
+      "commands.unmentioned: \"allowlist\"). Bot senders are never authorized.",
     ],
     currentPolicy: ({ cfg }) => {
       const raw = readCliqSection(cfg).groupPolicy;

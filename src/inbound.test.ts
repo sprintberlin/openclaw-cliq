@@ -53,6 +53,7 @@ import {
 import { verifyWebhookSecret } from "./webhook-security.js";
 import { lookupCliqChatId, resetCliqTypingState } from "./heartbeat.js";
 import { resolveCliqConfig, CliqChatHistoryHttpError, type ResolvedCliqAccount } from "./client.js";
+import { setCliqDefaultLogger } from "./logger.js";
 
 function account(overrides: Partial<ResolvedCliqAccount> = {}): ResolvedCliqAccount {
   return {
@@ -2036,6 +2037,129 @@ describe("dispatchCliqInbound — native slash command authorization (issue #91)
     expect(capture.ctxPayload?.CommandSource).toBeUndefined();
     expect(capture.ctxPayload?.CommandAuthorized).toBeUndefined();
     expect(capture.ctxPayload?.GroupSystemPrompt).toBe(CLIQ_UNMENTIONED_GROUP_PROMPT);
+  });
+
+  it("authorizes an unmentioned always-on group /new from an explicit allowFrom id by default (#406)", async () => {
+    const capture: { ctxPayload?: Record<string, unknown> } = {};
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    try {
+      const parsed = parseCliqWebhookPayload(
+        groupPayload({ handler: "participation", mentions: undefined, message: "/new" }),
+      )!;
+      expect(parsed.isMention).toBe(false);
+      await dispatchCliqInbound({
+        runtime: mockRuntime(capture),
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b", allowFrom: ["u2"] } } } as never,
+        account: resolveCliqConfig({
+          channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b", allowFrom: ["u2"] } },
+        } as never),
+        parsed,
+        client: makeClient(),
+      });
+      expect(capture.ctxPayload?.CommandSource).toBe("native");
+      expect(capture.ctxPayload?.CommandAuthorized).toBe(true);
+      expect(capture.ctxPayload?.GroupSystemPrompt).toBe(CLIQ_UNMENTIONED_GROUP_PROMPT);
+      expect(infos.some((m) => m.includes("reason=commands.unmentioned=off"))).toBe(false);
+    } finally {
+      setCliqDefaultLogger(null);
+    }
+  });
+
+  it("logs one redacted info line when an allowlisted human's unmentioned slash command is blocked by commands.unmentioned=off (#406)", async () => {
+    const capture: { ctxPayload?: Record<string, unknown> } = {};
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    try {
+      const parsed = parseCliqWebhookPayload(
+        groupPayload({ handler: "participation", mentions: undefined, message: "/new secret-arg" }),
+      )!;
+      await dispatchCliqInbound({
+        runtime: mockRuntime(capture),
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b" } } } as never,
+        account: account({ commands: { unmentioned: "off" }, allowFrom: ["u2"] }),
+        parsed,
+        client: makeClient(),
+      });
+      expect(capture.ctxPayload?.CommandSource).toBeUndefined();
+      expect(capture.ctxPayload?.CommandAuthorized).toBeUndefined();
+      const hintLines = infos.filter((m) => m.includes("reason=commands.unmentioned=off"));
+      expect(hintLines).toHaveLength(1);
+      expect(hintLines[0]).toContain("commands.unmentioned");
+      expect(hintLines[0]).not.toContain("u2");
+      expect(hintLines[0]).not.toContain("secret-arg");
+      expect(hintLines[0]).not.toContain("dev-team");
+    } finally {
+      setCliqDefaultLogger(null);
+    }
+  });
+
+  it("keeps wildcard allowFrom unmentioned commands off by default and logs the hint for humans, never for bots or unlisted senders (#406)", async () => {
+    const infos: string[] = [];
+    setCliqDefaultLogger({ info: (m) => { infos.push(m); } });
+    try {
+      const cfg = { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b", allowFrom: ["*"] } } } as never;
+      const acct = resolveCliqConfig(cfg);
+      expect(acct.commands?.unmentioned).toBe("off");
+
+      // Wildcard human sender: unauthorized, logged once.
+      const humanCapture: { ctxPayload?: Record<string, unknown> } = {};
+      await dispatchCliqInbound({
+        runtime: mockRuntime(humanCapture),
+        cfg,
+        account: acct,
+        parsed: parseCliqWebhookPayload(
+          groupPayload({ handler: "participation", mentions: undefined, message: "/new" }),
+        )!,
+        client: makeClient(),
+      });
+      expect(humanCapture.ctxPayload?.CommandSource).toBeUndefined();
+      expect(humanCapture.ctxPayload?.CommandAuthorized).toBeUndefined();
+      expect(infos.filter((m) => m.includes("reason=commands.unmentioned=off"))).toHaveLength(1);
+
+      // Bot sender under wildcard allowFrom: unauthorized, no hint log.
+      infos.length = 0;
+      const botCapture: { ctxPayload?: Record<string, unknown> } = {};
+      await dispatchCliqInbound({
+        runtime: mockRuntime(botCapture),
+        cfg,
+        account: resolveCliqConfig({
+          channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b", allowFrom: ["*"], selfSenderIds: ["b-paula"] } },
+        } as never),
+        parsed: parseCliqWebhookPayload(
+          groupPayload({
+            handler: "participation",
+            mentions: undefined,
+            message: "/new",
+            user: { id: "b-paula", name: "Paula" },
+          }),
+        )!,
+        client: makeClient(),
+      });
+      expect(botCapture.ctxPayload?.CommandSource).toBeUndefined();
+      expect(botCapture.ctxPayload?.CommandAuthorized).toBeUndefined();
+      expect(infos.filter((m) => m.includes("reason=commands.unmentioned=off"))).toHaveLength(0);
+
+      // Unlisted sender under explicit allowFrom default: unauthorized, no hint log.
+      infos.length = 0;
+      const unlistedCapture: { ctxPayload?: Record<string, unknown> } = {};
+      await dispatchCliqInbound({
+        runtime: mockRuntime(unlistedCapture),
+        cfg: { channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b", allowFrom: ["someone-else"] } } } as never,
+        account: resolveCliqConfig({
+          channels: { cliq: { clientId: "c", clientSecret: "s", botId: "b", allowFrom: ["someone-else"] } },
+        } as never),
+        parsed: parseCliqWebhookPayload(
+          groupPayload({ handler: "participation", mentions: undefined, message: "/new" }),
+        )!,
+        client: makeClient(),
+      });
+      expect(unlistedCapture.ctxPayload?.CommandSource).toBeUndefined();
+      expect(unlistedCapture.ctxPayload?.CommandAuthorized).toBeUndefined();
+      expect(infos.filter((m) => m.includes("reason=commands.unmentioned=off"))).toHaveLength(0);
+    } finally {
+      setCliqDefaultLogger(null);
+    }
   });
 
   it("authorizes an unmentioned always-on group /new from an allowFrom sender when commands.unmentioned is allowlist (#316)", async () => {
@@ -7705,11 +7829,26 @@ describe("unmentioned always-on group turns (issue #283)", () => {
       ).toBe(false);
     });
 
-    it("stays off by default and for unlisted senders (#285 regression)", () => {
+    it("defaults to allowlist for explicit allowFrom ids and stays off for wildcard/empty/explicit-off/unlisted (#285, #406)", () => {
       const parsed = parseCliqWebhookPayload(slashPayload())!;
-      // Default: no authorization even for an allowlisted sender.
+      // Explicit non-wildcard allowFrom with unset commands defaults to allowlist.
       expect(
         cliqUnmentionedCommandAuthorized(parsed, account({ allowFrom: ["u123"] })),
+      ).toBe(true);
+      // Explicit opt-out keeps #285 guard even for an allowlisted sender.
+      expect(
+        cliqUnmentionedCommandAuthorized(parsed, account({
+          commands: { unmentioned: "off" },
+          allowFrom: ["u123"],
+        })),
+      ).toBe(false);
+      // Wildcard allowFrom with unset commands stays off (#285 guard).
+      expect(
+        cliqUnmentionedCommandAuthorized(parsed, account({ allowFrom: ["*"] })),
+      ).toBe(false);
+      // Empty allowFrom stays off.
+      expect(
+        cliqUnmentionedCommandAuthorized(parsed, account({ allowFrom: [] })),
       ).toBe(false);
       // Opted in, but the sender is not on any allowlist.
       expect(

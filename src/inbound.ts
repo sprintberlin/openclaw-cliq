@@ -14,6 +14,7 @@ import {
   DEFAULT_CLIQ_CONFIRM_TEXT,
   DEFAULT_CLIQ_CANCELLED_TEXT,
   DEFAULT_CLIQ_STREAMING_MIN_EDIT_INTERVAL_MS,
+  hasExplicitCliqAllowFrom,
   resolveCliqApiVersion,
 } from "./client.js";
 import { stripCliqMentions } from "./mentions.js";
@@ -1462,13 +1463,16 @@ export function cliqUnmentionedProgressAdmitted(
 }
 
 /**
- * Resolve the effective #316 policy: per-channel `commandUnmentioned` wins,
- * then the `*` entry, then the account-level `commands.unmentioned` (default
- * `"off"`). Mirrors {@link resolveCliqThinkingUnmentioned}.
+ * Resolve the effective #316 / #406 policy: per-channel `commandUnmentioned`
+ * wins, then the `*` entry, then explicit account-level `commands.unmentioned`,
+ * then `"allowlist"` when `allowFrom` lists explicit non-wildcard ids (not
+ * `"*"`), otherwise `"off"`. Mirrors {@link resolveCliqThinkingUnmentioned}.
  */
 export function resolveCliqCommandUnmentioned(
   parsed: Pick<ParsedCliqInbound, "channelUniqueName" | "channelId" | "chatId">,
-  account: Pick<ResolvedCliqAccount, "groups" | "commands">,
+  account: Pick<ResolvedCliqAccount, "groups" | "commands"> & {
+    allowFrom?: ReadonlyArray<string | number>;
+  },
 ): "off" | "allowlist" {
   const groups = account.groups ?? {};
   const wanted = (
@@ -1487,20 +1491,28 @@ export function resolveCliqCommandUnmentioned(
     (wanted ? entryFor(wanted)?.commandUnmentioned : undefined) ??
     entryFor("*")?.commandUnmentioned;
   if (override === "allowlist" || override === "off") return override;
-  return account.commands?.unmentioned === "allowlist" ? "allowlist" : "off";
+  if (
+    account.commands?.unmentioned === "allowlist" ||
+    account.commands?.unmentioned === "off"
+  ) {
+    return account.commands.unmentioned;
+  }
+  return hasExplicitCliqAllowFrom(account.allowFrom) ? "allowlist" : "off";
 }
 
 /**
  * Whether a native slash command on an UNMENTIONED always-on group turn may be
- * authorized (issue #316).
+ * authorized (issues #316, #406).
  *
- * The default `commands.unmentioned: "off"` keeps #285: unaddressed `/model`
- * chatter never executes a session-level command. `"allowlist"` (account-level
- * or the per-channel `commandUnmentioned` override) authorizes it only for a
- * trusted HUMAN sender: on `allowFrom` (incl. `*`), the SDK allow-from
- * store, or pairing-approved. The full self/ignore set (`botId` /
- * `botName` / `ownSenderIds` / `selfSenderIds`) is checked first and is never
- * authorized in any mode, so bot ping-pong protection (#283 / #285) holds.
+ * When `commands.unmentioned` is unset, explicit non-wildcard `allowFrom` ids
+ * default to `"allowlist"`; empty or wildcard (`*`) `allowFrom` stays `"off"`
+ * (#285 guard). Explicit `"off"` (account-level or per-channel
+ * `commandUnmentioned`) always disables authorization. `"allowlist"`
+ * authorizes it only for a trusted HUMAN sender: on `allowFrom` (incl. `*`),
+ * the SDK allow-from store, or pairing-approved. The full self/ignore set
+ * (`botId` / `botName` / `ownSenderIds` / `selfSenderIds`) is checked first
+ * and is never authorized in any mode, so bot ping-pong protection (#283 /
+ * #285) holds.
  */
 export function cliqUnmentionedCommandAuthorized(
   parsed: ParsedCliqInbound,
@@ -2047,33 +2059,44 @@ export async function dispatchCliqInbound(params: {
         }
       : {};
 
-  // Issue #316: opt-in native-command authorization for unmentioned always-on
+  // Issue #316 / #406: native-command authorization for unmentioned always-on
   // turns from trusted humans. The SDK allow-from store is only read when the
-  // option is on and this is actually an unmentioned slash command, so
-  // ordinary traffic pays nothing.
+  // policy resolves to "allowlist" and this is actually an unmentioned slash
+  // command, so ordinary traffic and off-mode turns pay nothing. When the
+  // policy resolves to "off" for an allowlisted human's unmentioned slash
+  // command, emit one redacted info line so the cause is visible in logs.
   let unmentionedCommandAuthorized = false;
   if (
     !isAbort &&
     parsed.isGroup &&
     cleanText.startsWith("/") &&
-    resolveCliqCommandUnmentioned(parsed, account) === "allowlist" &&
     isCliqUnmentionedGroupTurn(parsed, account)
   ) {
-    let sdkAllowFrom: string[] = [];
-    try {
-      sdkAllowFrom =
-        (await runtime.channel.pairing?.readAllowFromStore?.({
-          channel: "cliq",
-          accountId: account.accountId ?? "",
-        })) ?? [];
-    } catch (err) {
-      onError?.(err, { kind: "commands-unmentioned-allowfrom" });
+    if (resolveCliqCommandUnmentioned(parsed, account) === "allowlist") {
+      let sdkAllowFrom: string[] = [];
+      try {
+        sdkAllowFrom =
+          (await runtime.channel.pairing?.readAllowFromStore?.({
+            channel: "cliq",
+            accountId: account.accountId ?? "",
+          })) ?? [];
+      } catch (err) {
+        onError?.(err, { kind: "commands-unmentioned-allowfrom" });
+      }
+      unmentionedCommandAuthorized = cliqUnmentionedCommandAuthorized(
+        parsed,
+        account,
+        { sdkAllowFrom },
+      );
+    } else if (
+      !isCliqSelfMessage(parsed, account).self &&
+      (isCliqSenderAllowed(parsed.senderId, account.allowFrom) ||
+        isCliqSenderApproved(parsed.senderId, account))
+    ) {
+      getCliqDefaultLogger()?.info?.(
+        `[cliq] unmentioned slash command not authorized (reason=commands.unmentioned=off, handler=${parsed.handler ?? "unknown"}; @mention the bot or set channels.cliq.commands.unmentioned="allowlist" or groups.<ch>.commandUnmentioned="allowlist")`,
+      );
     }
-    unmentionedCommandAuthorized = cliqUnmentionedCommandAuthorized(
-      parsed,
-      account,
-      { sdkAllowFrom },
-    );
   }
 
   const ctxPayload = runtime.channel.reply.finalizeInboundContext({
@@ -2154,9 +2177,11 @@ export async function dispatchCliqInbound(params: {
     // was diagnosed), explicit mentions of this bot, and replies to this
     // bot. On an always-on group, unaddressed "/model" chatter is ambient
     // noise and must never execute a session-level command.
-    // #316: `commands.unmentioned: "allowlist"` additionally authorizes an
-    // unmentioned slash command from a trusted HUMAN sender (allowFrom /
-    // pairing-approved); bot identities are never authorized.
+    // #316 / #406: `commands.unmentioned` resolves to `"allowlist"` when
+    // explicitly set or when `allowFrom` lists explicit non-wildcard ids
+    // (not `"*"`), authorizing an unmentioned slash command from a trusted
+    // HUMAN sender (allowFrom / pairing-approved); bot identities are never
+    // authorized.
     ...(!isAbort &&
     cleanText.startsWith("/") &&
     (!parsed.isGroup ||

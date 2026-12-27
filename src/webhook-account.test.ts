@@ -17,15 +17,64 @@ const CONFIGURED = cfgWith({
   botName: "MyBot",
 });
 
-describe("resolveCliqConfig — unmentioned command policy (#316)", () => {
-  it("keeps commands off by default and resolves the opt-in", () => {
+describe("resolveCliqConfig — unmentioned command policy (#316, #406)", () => {
+  it("resolves off for empty/wildcard allowFrom and allowlist for explicit allowFrom ids when unset", () => {
     expect(resolveCliqConfig(CONFIGURED).commands).toEqual({ unmentioned: "off" });
-    expect(resolveCliqConfig(cfgWith({
-      clientId: "id",
-      clientSecret: "secret",
-      botId: "bot",
-      commands: { unmentioned: "allowlist" },
-    })).commands).toEqual({ unmentioned: "allowlist" });
+    expect(
+      resolveCliqConfig(
+        cfgWith({
+          clientId: "id",
+          clientSecret: "secret",
+          botId: "bot",
+          allowFrom: ["u123"],
+        }),
+      ).commands,
+    ).toEqual({ unmentioned: "allowlist" });
+    expect(
+      resolveCliqConfig(
+        cfgWith({
+          clientId: "id",
+          clientSecret: "secret",
+          botId: "bot",
+          allowFrom: ["*"],
+        }),
+      ).commands,
+    ).toEqual({ unmentioned: "off" });
+    expect(
+      resolveCliqConfig(
+        cfgWith({
+          clientId: "id",
+          clientSecret: "secret",
+          botId: "bot",
+          allowFrom: ["u123", "*"],
+        }),
+      ).commands,
+    ).toEqual({ unmentioned: "off" });
+  });
+
+  it("honors explicit commands.unmentioned overrides over the allowFrom default", () => {
+    expect(
+      resolveCliqConfig(
+        cfgWith({
+          clientId: "id",
+          clientSecret: "secret",
+          botId: "bot",
+          allowFrom: ["u123"],
+          commands: { unmentioned: "off" },
+        }),
+      ).commands,
+    ).toEqual({ unmentioned: "off" });
+    expect(
+      resolveCliqConfig(
+        cfgWith({
+          clientId: "id",
+          clientSecret: "secret",
+          botId: "bot",
+          allowFrom: ["*"],
+          commands: { unmentioned: "allowlist" },
+        }),
+      ).commands,
+    ).toEqual({ unmentioned: "allowlist" });
   });
 });
 
