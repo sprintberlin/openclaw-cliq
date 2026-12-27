@@ -707,3 +707,58 @@ describe("collectCliqPreviewWarnings — maintenance capabilities (issue #93)", 
     expect(joined).toContain("refreshToken");
   });
 });
+
+describe("collectCliqPreviewWarnings — always-on native commands (issue #406)", () => {
+  const base = {
+    clientId: "id",
+    clientSecret: "secret",
+    botId: "franzi",
+    webhookSecret: "wh",
+    refreshToken: "rt",
+  };
+
+  it("warns when requireMention is false and commands.unmentioned resolves to off", () => {
+    for (const overrides of [
+      { allowFrom: [], groups: { ops: { requireMention: false }, dev: { requireMention: false } } },
+      { allowFrom: ["*"], groups: { dev: { requireMention: false } } },
+      { allowFrom: ["u123"], commands: { unmentioned: "off" }, groups: { dev: { requireMention: false } } },
+      { allowFrom: ["u123"], commands: { unmentioned: "allowlist" }, groups: { dev: { requireMention: false, commandUnmentioned: "off" } } },
+    ]) {
+      const warnings = collectCliqPreviewWarnings({
+        cfg: cfgWith({ ...base, ...overrides }),
+        doctorFixCommand: "openclaw doctor --fix",
+      });
+      const hit = warnings.find((w) => w.includes("requireMention: false"));
+      expect(hit).toBeDefined();
+      expect(hit).toContain("/new");
+      expect(hit).toContain("@mention");
+      expect(hit).toContain('channels.cliq.commands.unmentioned: "allowlist"');
+    }
+    const multi = collectCliqPreviewWarnings({
+      cfg: cfgWith({
+        ...base,
+        allowFrom: [],
+        groups: { ops: { requireMention: false }, dev: { requireMention: false } },
+      }),
+      doctorFixCommand: "openclaw doctor --fix",
+    });
+    expect(multi.find((w) => w.includes("requireMention: false"))).toContain("(dev, ops)");
+  });
+
+  it("does not warn when commands.unmentioned resolves to allowlist, groups are disabled, or requireMention is not false", () => {
+    for (const overrides of [
+      { allowFrom: ["u123"], groups: { dev: { requireMention: false } } },
+      { allowFrom: ["*"], commands: { unmentioned: "allowlist" }, groups: { dev: { requireMention: false } } },
+      { allowFrom: [], groups: { dev: { requireMention: false, commandUnmentioned: "allowlist" } } },
+      { allowFrom: [], groups: { "*": { commandUnmentioned: "allowlist" }, dev: { requireMention: false } } },
+      { allowFrom: [], groupPolicy: "disabled", groups: { dev: { requireMention: false } } },
+      { allowFrom: [], groups: { dev: { requireMention: true } } },
+    ]) {
+      const warnings = collectCliqPreviewWarnings({
+        cfg: cfgWith({ ...base, ...overrides }),
+        doctorFixCommand: "openclaw doctor --fix",
+      });
+      expect(warnings.find((w) => w.includes("requireMention: false"))).toBeUndefined();
+    }
+  });
+});

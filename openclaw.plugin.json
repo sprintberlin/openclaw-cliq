@@ -1635,7 +1635,7 @@
                     "off",
                     "allowlist"
                   ],
-                  "description": "Authorize native slash commands on unmentioned always-on group turns: \"off\" (default) keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
+                  "description": "Authorize native slash commands on unmentioned always-on group turns: when unset, defaults to \"allowlist\" if allowFrom lists explicit non-wildcard user ids (not \"*\") and \"off\" otherwise; explicit \"off\" keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
                 }
               }
             }
@@ -1667,7 +1667,7 @@
               "off",
               "allowlist"
             ],
-            "description": "Authorize native slash commands on unmentioned always-on group turns: \"off\" (default) keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
+            "description": "Authorize native slash commands on unmentioned always-on group turns: when unset, defaults to \"allowlist\" if allowFrom lists explicit non-wildcard user ids (not \"*\") and \"off\" otherwise; explicit \"off\" keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
           }
         }
       }
@@ -3301,7 +3301,7 @@
                         "off",
                         "allowlist"
                       ],
-                      "description": "Authorize native slash commands on unmentioned always-on group turns: \"off\" (default) keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
+                      "description": "Authorize native slash commands on unmentioned always-on group turns: when unset, defaults to \"allowlist\" if allowFrom lists explicit non-wildcard user ids (not \"*\") and \"off\" otherwise; explicit \"off\" keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
                     }
                   }
                 }
@@ -3333,7 +3333,7 @@
                   "off",
                   "allowlist"
                 ],
-                "description": "Authorize native slash commands on unmentioned always-on group turns: \"off\" (default) keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
+                "description": "Authorize native slash commands on unmentioned always-on group turns: when unset, defaults to \"allowlist\" if allowFrom lists explicit non-wildcard user ids (not \"*\") and \"off\" otherwise; explicit \"off\" keeps the #285 guard; \"allowlist\" authorizes commands from senders on allowFrom (including *) or pairing-approved. Bot senders (botId / botName / ownSenderIds / selfSenderIds) are never authorized. DMs, @mentions, and replies to the bot stay authorized regardless."
               }
             }
           }

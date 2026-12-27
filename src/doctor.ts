@@ -16,6 +16,7 @@ import { hasConfiguredSecretInput } from "openclaw/plugin-sdk/secret-input-runti
 import {
   normalizeCliqApiVersionConfig,
   resolveCliqApiVersion,
+  resolveCliqCommandsUnmentionedDefault,
   resolveCliqStreamingConfig,
 } from "./client.js";
 import { CLIQ_CAPABILITIES } from "./capabilities.js";
@@ -142,6 +143,43 @@ function collectCliqPreviewWarnings(params: {
     warnings.push(
       `- channels.cliq: streaming.mode resolves to "${streamingMode}" but no refreshToken is configured. Live-edit and progress drafts in DMs${groupsEnabled ? " and channels" : ""} need ZohoCliq.Messages.UPDATE on a user-context refresh token; without it, preview edits fall back to a normal final response. Configure refreshToken (with ZohoCliq.Messages.UPDATE via README §3c) or set streaming.mode to "off" to keep a single final reply deliberately.`,
     );
+  }
+  if (groupsEnabled && section.groups && typeof section.groups === "object") {
+    const groups = section.groups as Record<string, unknown>;
+    const starEntry = groups["*"];
+    const starOverride =
+      starEntry && typeof starEntry === "object"
+        ? (starEntry as Record<string, unknown>).commandUnmentioned
+        : undefined;
+    const defaultUnmentioned = resolveCliqCommandsUnmentionedDefault({
+      commands:
+        section.commands && typeof section.commands === "object"
+          ? (section.commands as { unmentioned?: unknown })
+          : undefined,
+      allowFrom,
+    });
+    const alwaysOnUnmentionedOff: string[] = [];
+    for (const [key, value] of Object.entries(groups)) {
+      if (!value || typeof value !== "object") continue;
+      const entry = value as Record<string, unknown>;
+      if (entry.requireMention !== false) continue;
+      const override =
+        entry.commandUnmentioned ?? (key !== "*" ? starOverride : undefined);
+      const effective =
+        override === "allowlist" || override === "off"
+          ? override
+          : defaultUnmentioned;
+      if (effective !== "allowlist") {
+        alwaysOnUnmentionedOff.push(key);
+      }
+    }
+    alwaysOnUnmentionedOff.sort();
+    if (alwaysOnUnmentionedOff.length > 0) {
+      const list = alwaysOnUnmentionedOff.join(", ");
+      warnings.push(
+        `- channels.cliq: always-on group${alwaysOnUnmentionedOff.length > 1 ? "s" : ""} (${list}) have requireMention: false while commands.unmentioned resolves to "off". Native slash commands such as /new need an @mention or reply to the bot unless you set channels.cliq.commands.unmentioned: "allowlist" (or groups.<ch>.commandUnmentioned: "allowlist").`,
+      );
+    }
   }
   if (
     hasCoreCredentials &&

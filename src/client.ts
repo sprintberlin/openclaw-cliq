@@ -471,9 +471,9 @@ export interface CliqChannelConfig {
   };
   /**
    * Native-command authorization policy for UNMENTIONED always-on group
-   * turns (issue #316, `channels.cliq.commands`).
-   * - `"off"` (default): today's #285 behavior — unaddressed `/command`
-   *   chatter is ambient noise and never executes a session-level command.
+   * turns (issues #316, #406, `channels.cliq.commands`).
+   * - `"off"`: #285 guard — unaddressed `/command` chatter is ambient noise
+   *   and never executes a session-level command.
    * - `"allowlist"`: authorize the command only when the sender is a
    *   trusted human — on `allowFrom` (incl. `*`), the SDK allow-from
    *   store, or pairing-approved. Bot senders (`botId` / `botName` /
@@ -481,6 +481,9 @@ export interface CliqChannelConfig {
    *   so the #283/#285 bot ping-pong protection stays intact. DMs,
    *   explicit @mentions, and replies to this bot remain authorized
    *   regardless of this option (#91).
+   *
+   * When unset, defaults to `"allowlist"` if `allowFrom` lists explicit
+   * non-wildcard user ids (not `"*"`), and to `"off"` otherwise (#406).
    * Per-channel override: `groups.<ch>.commandUnmentioned`.
    */
   commands?: {
@@ -1019,9 +1022,10 @@ export interface ResolvedCliqAccount {
   groups?: Record<string, unknown>;
   trustedOrganization?: CliqTrustedOrganizationConfig;
   /**
-   * Resolved #316 policy for native commands on unmentioned always-on group
-   * turns. `"off"` (default) keeps #285; `"allowlist"` authorizes only
-   * trusted human senders. Absent test/legacy shapes mean `"off"`.
+   * Resolved #316 / #406 policy for native commands on unmentioned always-on
+   * group turns. When unset in config, defaults to `"allowlist"` if
+   * `allowFrom` lists explicit non-wildcard user ids (not `"*"`), and to
+   * `"off"` otherwise.
    */
   commands?: { unmentioned: "off" | "allowlist" };
   selfSenderIds: string[];
@@ -1159,6 +1163,37 @@ export interface ResolvedCliqAccount {
   };
 }
 
+/**
+ * Whether `allowFrom` lists explicit non-wildcard sender ids (at least one
+ * non-empty entry and no `"*"` wildcard). Used to decide the #406 default for
+ * `commands.unmentioned`.
+ */
+export function hasExplicitCliqAllowFrom(
+  allowFrom: ReadonlyArray<string | number> | undefined,
+): boolean {
+  if (!Array.isArray(allowFrom) || allowFrom.length === 0) return false;
+  const entries = allowFrom
+    .map((entry) => String(entry).trim())
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0) return false;
+  return !entries.some((entry) => entry === "*");
+}
+
+/**
+ * Resolve the account-level `commands.unmentioned` policy (issues #316, #406).
+ * Explicit `"allowlist"` or `"off"` wins; when unset, defaults to `"allowlist"`
+ * if `allowFrom` lists explicit non-wildcard ids (not `"*"`), and `"off"`
+ * otherwise.
+ */
+export function resolveCliqCommandsUnmentionedDefault(params: {
+  commands?: { unmentioned?: unknown };
+  allowFrom?: ReadonlyArray<string | number>;
+}): "off" | "allowlist" {
+  const raw = params.commands?.unmentioned;
+  if (raw === "allowlist" || raw === "off") return raw;
+  return hasExplicitCliqAllowFrom(params.allowFrom) ? "allowlist" : "off";
+}
+
 export function resolveCliqConfig(
   cfg: OpenClawConfig,
   accountId?: string | null,
@@ -1216,8 +1251,10 @@ export function resolveCliqConfig(
      ackPolicyLegacyImmediate,
      allowBlockingAck: section?.allowBlockingAck === true,
     commands: {
-      unmentioned:
-        section?.commands?.unmentioned === "allowlist" ? "allowlist" : "off",
+      unmentioned: resolveCliqCommandsUnmentionedDefault({
+        commands: section?.commands,
+        allowFrom: section?.allowFrom,
+      }),
     },
     selfSenderIds: section?.selfSenderIds ?? [],
     blockStreaming,
