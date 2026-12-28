@@ -123,7 +123,21 @@ Use this for a channel dedicated to one bot, where ordinary messages should reac
 2. Confirm the bot has `message_handler`, `mention_handler`, and `participation_handler`. Unmentioned channel messages arrive only through `participation_handler`; `message_handler` is DM-only and `mention_handler` fires only for a real mention. `openclaw cliq doctor` reports whether the handlers match this deployment's webhook URL and secret.
 3. In the channel, choose **⋯ → Bots** and add the bot. A typed `@Name` is not a mention; only the typeahead mention is.
 
-   Scriptable alternative (user-context token with `ZohoCliq.Channels.UPDATE`, live-verified EU): `POST /api/v2/channels/{channel_id}/bots` with `{"bot_id": "<bot internal b-... id>"}`. The unique name and a `bot_ids` array are rejected. The channel is created with `POST /api/v2/channels` (`{"name", "level": "private", "invite_only": true, "user_ids": [...]}`, scope `Channels.CREATE`); the response carries `channel_id` and `unique_name`. A `{"status":"Success"}` response proves only that the REST call succeeded — it does not prove inbound events will arrive.
+   Scriptable alternative (no UI, live-verified EU): create the channel with `POST /api/v2/channels` (`{"name", "level": "private", "invite_only": true, "user_ids": [...]}`, scope `ZohoCliq.Channels.CREATE`), read `channel_id` and `unique_name` from the response, then add the bot with a user-context token holding `ZohoCliq.Channels.UPDATE`:
+
+```bash
+curl -sS -X POST "https://<api-host>/api/v2/channels/<channel_id>/bots" \
+  -H "Authorization: Zoho-oauthtoken $CLIQ_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"bot_id":"<bot-internal-b-id>"}'
+```
+
+   Expected response: `{"status":"Success",...}`. Use the bot's internal `b-...` ID (not `botId` / unique name) and the channel's `channel_id` (not `unique_name`). Known rejections (EU):
+   - `bot_id` set to the unique name → `400 input_pattern_mismatch`
+   - `bot_ids` array instead of singular `bot_id` → `400 param_missing`
+   - `/api/v2/channelsbyname/{name}/bots` → `404 request_url_invalid`
+
+   A `{"status":"Success"}` response proves only that the REST call succeeded — it does not prove inbound events will arrive.
 4. Read the current policy first and keep it:
 
 ```bash
