@@ -113,6 +113,40 @@ For smooth interactive progress across all model tiers, configure streaming prog
 
 *Note:* `session.dmScope: "per-channel-peer"` is required whenever more than one person can DM the bot, ensuring isolated conversation state per user.
 
+## Single-bot topic channel
+
+Use this for a channel dedicated to one bot, where ordinary messages should reach that bot without an explicit @mention. Adding the bot in Cliq is not sufficient: unmentioned channel traffic is dropped until every gate below is open. Keys are matched case-insensitively. `groups."*"` applies only to channels without an explicit entry; do not rely on it when this channel has its own entry.
+
+1. In the channel, choose **⋯ → Bots** and add the bot. A typed `@Name` is not a mention; only the typeahead mention is.
+2. Confirm the bot record has all three `channel_participation` values: `listen_message`, `send_message`, and `auto_follow_thread`. Without them, Zoho rejects channel participation with `bot_permission_denied`.
+3. Confirm the bot has `message_handler`, `mention_handler`, and `participation_handler`. Unmentioned channel messages arrive only through `participation_handler`; `message_handler` is DM-only and `mention_handler` fires only for a real mention. `openclaw cliq doctor` reports whether all three handlers match this deployment's webhook URL and secret.
+4. Set the channel-specific policy on the gateway that owns the bot:
+
+```bash
+openclaw config set channels.cliq.groupPolicy open
+openclaw config set channels.cliq.groups.<channel-unique-name> '{"requireMention":false}' --strict-json
+openclaw config validate
+```
+
+Use the Cliq **channel unique name**, not its display name or channel ID. Use `allowlist` instead of `open` when only named channels may be admitted; the channel still needs its own `groups` entry. `disabled` blocks every channel.
+5. Set sender loop protection before enabling the channel:
+
+```bash
+openclaw config set channels.cliq.ownSenderIds '["<this-bot-internal-b-id>"]' --strict-json
+openclaw config set channels.cliq.selfSenderIds '["<other-bot-internal-b-id>"]' --strict-json
+```
+
+`ownSenderIds` contains this bot's internal `b-...` ID. `selfSenderIds` contains the internal IDs of other bots allowed to post in the channel. Do not put those other bots in `ownSenderIds`.
+6. Validate and restart if the gateway says the changed field requires it. A config-valid result does not by itself prove the route is live.
+
+Verify with one unmentioned message. Success is one reply from the intended bot. If nothing arrives, inspect the gateway log:
+
+- No webhook log: bot membership, `channel_participation`, or `participation_handler` is missing.
+- `inbound skipped: not_mentioned`: the webhook arrived, but this channel does not resolve `requireMention: false`.
+- A mention-only test uses the typeahead mention. It proves the mention route, not the unmentioned route.
+
+Keep `allowFrom` explicit when native commands should work without a mention. With explicit non-wildcard IDs, `commands.unmentioned` defaults to `allowlist`; `off` still requires a mention or reply for commands such as `/new`.
+
 ## Issue Rule
 
 Everything that does not work or could be better gets a GitHub issue on `sprintberlin/openclaw-cliq` — bugs and improvement ideas alike, from agents, operators, and humans. File it in the same task, before reporting done. Unsure whether it is a defect? File anyway; duplicates are closed without fuss.

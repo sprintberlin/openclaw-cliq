@@ -13,6 +13,8 @@ publish workflow extracts the matching section as the release notes (see
 
 ### Added
 
+- Document the single-bot topic-channel setup in the bundled Cliq skill: channel membership, `channel_participation`, `participation_handler`, channel-specific `requireMention: false`, and `ownSenderIds` / `selfSenderIds` loop protection. Link the procedure from the bot setup steps in the README. No runtime behavior, config field, or OAuth scope changed.
+
 - The active-turn ack reaction (`channels.cliq.ackReactionActiveTurn`, #407) now also applies to channel follow-ups: a channel message arriving while another turn is already active on the same `(accountId, sessionKey, target)` lane gets the hourglass instead of the eyes reaction ([#411](https://github.com/sprintberlin/openclaw-cliq/issues/411)). All existing ack gates still apply; reactions stay add-only. No new config field or OAuth scope.
 
 - **Cliq-only `channels.cliq.ackReactionScope` override for the automatic ack reaction (#409).**
