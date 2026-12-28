@@ -120,6 +120,8 @@ Use this for a channel dedicated to one bot, where ordinary messages should reac
 1. Confirm the bot record has all three `channel_participation` values: `listen_message`, `send_message`, and `auto_follow_thread`. Without them, adding the bot to a channel fails with `bot_permission_denied`.
 2. Confirm the bot has `message_handler`, `mention_handler`, and `participation_handler`. Unmentioned channel messages arrive only through `participation_handler`; `message_handler` is DM-only and `mention_handler` fires only for a real mention. `openclaw cliq doctor` reports whether the handlers match this deployment's webhook URL and secret.
 3. In the channel, choose **⋯ → Bots** and add the bot. A typed `@Name` is not a mention; only the typeahead mention is.
+
+   Scriptable alternative (user-context token with `ZohoCliq.Channels.UPDATE`, live-verified EU): `POST /api/v2/channels/{channel_id}/bots` with `{"bot_id": "<bot internal b-... id>"}`. The unique name and a `bot_ids` array are rejected. The channel is created with `POST /api/v2/channels` (`{"name", "level": "private", "invite_only": true, "user_ids": [...]}`, scope `Channels.CREATE`); the response carries `channel_id` and `unique_name`.
 4. Read the current policy first and keep it:
 
 ```bash
@@ -156,6 +158,7 @@ Verify with one unmentioned message. Success is one reply from the intended bot.
 - No inbound log line at all: bot membership, `channel_participation`, or `participation_handler` is missing.
 - `inbound skipped: not_mentioned`: the webhook arrived, but this channel does not resolve `requireMention: false`.
 - A mention-only test uses the typeahead mention. It proves the mention route, not the unmentioned route.
+- Do not verify with a message posted through the REST API: API-posted messages do not trigger `participation_handler`, so the log stays empty even when everything is correct. Post the test message from a Cliq client.
 
 Keep `allowFrom` explicit when native commands should work without a mention. With explicit non-wildcard IDs, `commands.unmentioned` defaults to `allowlist`; `off` still requires a mention or reply for commands such as `/new`.
 
