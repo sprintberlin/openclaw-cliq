@@ -40,6 +40,6 @@ That error indicates missing bot-management consent rather than broken messaging
 4. Choose a dedicated `botId` and `botName`, generate a new `webhookSecret`, and provision a distinct `publicWebhookUrl` plus its DNS or tunnel route.
 5. Create the bot and its Message and Mention handlers, embedding this agent's URL and secret.
 6. If a bot with the intended unique name already exists, read back both handler scripts and diff their embedded webhook URL and secret against this deployment before declaring it ready. A matching unique name does not prove that the bot belongs to this deployment. Treat handler responses and diffs as secrets: do not print, log, or commit them. Update mismatched handlers before proceeding.
-7. Run the webhook preflight, then perform a real DM and channel-mention round trip. Preflight proves that the configured URL and secret reach the gateway; it does not prove that Zoho's stored handler contains those same values.
+7. Run the webhook preflight, then perform a real DM and channel-mention round trip from a Cliq client. Preflight proves that the configured URL and secret reach the gateway; it does not prove that Zoho's stored handler contains those same values.
 
 The webhook secret exists in both the gateway config and Zoho's stored Deluge scripts. Keep those copies synchronized and rotate the per-agent secret whenever bot-edit or `ZohoCliq.Bots.READ` access changes.
