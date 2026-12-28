@@ -1173,12 +1173,15 @@ A user can interrupt a running agent turn by sending a **stop intent** — `stop
 
 ### Verification
 
-After the steps above, send a test message:
+After the steps above, send a test message from a **Cliq client**:
 
 1. **DM the bot** in Cliq (if `dmPolicy` is `allowlist`, make sure your Zoho user id is in `allowFrom`).
 2. **@mention the bot** in a channel it was invited to.
+3. For an always-on channel (`requireMention: false`), post an unmentioned message from a real Cliq client (see [Single-bot topic channel](skills/cliq/SKILL.md#single-bot-topic-channel)).
 
-Both should trigger a `POST /cliq/webhook` on your gateway (visible in the gateway logs) and an agent reply in the same chat. If nothing arrives, check:
+> **Verification trap:** Do not verify `participation_handler` delivery by posting to a channel through the REST API or Zoho MCP (even with a user-context token). Zoho does not trigger `participation_handler` for API-posted channel messages (matching Zoho community reports): the message appears in the channel, but no webhook fires and the gateway log stays empty even when setup is correct. Likewise, a `{"status":"Success"}` response from `POST /api/v2/channels/{channel_id}/bots` proves only the REST call succeeded, not that inbound events arrive. A bot-posted API message is not a substitute either unless separately proven to trigger handlers (it does not today, and `ownSenderIds`/`selfSenderIds` suppress bot senders).
+
+Each should trigger a `POST /cliq/webhook` on your gateway (visible in the gateway logs) and an agent reply in the same chat. If nothing arrives, check:
 
 - The bot is **active/published** in Cliq.
 - The Deluge handler is saved and the webhook URL / secret are correct.
@@ -1202,7 +1205,7 @@ send bot message v2, postMessageInChannelByChannelUniqueName
 
 If the agent is also allowed to repair the setup, add `add bot to channel`, `create bot handler`, `update bot`, `update bot handler`, `create function v2`, `create function handler v2`, `update function v2`, and `update function handler v2`. Do not enable delete actions for routine onboarding.
 
-The agent can then verify that the bot is active and published, inspect Message/Mention handler metadata and execution errors, confirm channel membership, and run DM/channel end-to-end tests. The MCP connection does **not** expose or export the OAuth `clientId`, `clientSecret`, `refreshToken`, or the shared `webhookSecret`; those values still have to be supplied securely to OpenClaw once. Some Zoho MCP wrappers may reject `get bot handler` or handler-execution requests even though the underlying Zoho Cliq REST API supports them. In that case, inspect the handler in the Cliq UI or call the REST API directly; do not overwrite an unreadable handler blindly.
+The agent can then verify that the bot is active and published, inspect Message/Mention handler metadata and execution errors, confirm channel membership, and test outbound sends (`send bot message v2`, `postMessageInChannelByChannelUniqueName`). **Do not use MCP or REST API message posts to verify inbound `participation_handler` delivery on always-on (`requireMention: false`) channels:** Zoho does not trigger `participation_handler` for API-posted channel messages (including user-context tokens; matches Zoho community reports), so the gateway log stays empty even when setup is correct. Likewise, a `{"status":"Success"}` response from adding a bot via REST proves only the API mutation, not inbound event delivery. Verify always-on channel inbound with a real human message posted from a Cliq client. The MCP connection does **not** expose or export the OAuth `clientId`, `clientSecret`, `refreshToken`, or the shared `webhookSecret`; those values still have to be supplied securely to OpenClaw once. Some Zoho MCP wrappers may reject `get bot handler` or handler-execution requests even though the underlying Zoho Cliq REST API supports them. In that case, inspect the handler in the Cliq UI or call the REST API directly; do not overwrite an unreadable handler blindly.
 
 #### Cliq doctor
 

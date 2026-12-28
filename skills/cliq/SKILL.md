@@ -87,6 +87,8 @@ openclaw cliq doctor
 openclaw cliq doctor --json
 ```
 
+These commands verify configuration, OAuth, and the webhook route — they do not prove Zoho delivers channel inbound events. For always-on (`participation_handler`) channels, verify with a real human post from a Cliq client (see [Single-bot topic channel](#single-bot-topic-channel)).
+
 ## Recommended Production Settings
 
 For smooth interactive progress across all model tiers, configure streaming progress in `openclaw.json`:
@@ -121,7 +123,7 @@ Use this for a channel dedicated to one bot, where ordinary messages should reac
 2. Confirm the bot has `message_handler`, `mention_handler`, and `participation_handler`. Unmentioned channel messages arrive only through `participation_handler`; `message_handler` is DM-only and `mention_handler` fires only for a real mention. `openclaw cliq doctor` reports whether the handlers match this deployment's webhook URL and secret.
 3. In the channel, choose **⋯ → Bots** and add the bot. A typed `@Name` is not a mention; only the typeahead mention is.
 
-   Scriptable alternative (user-context token with `ZohoCliq.Channels.UPDATE`, live-verified EU): `POST /api/v2/channels/{channel_id}/bots` with `{"bot_id": "<bot internal b-... id>"}`. The unique name and a `bot_ids` array are rejected. The channel is created with `POST /api/v2/channels` (`{"name", "level": "private", "invite_only": true, "user_ids": [...]}`, scope `Channels.CREATE`); the response carries `channel_id` and `unique_name`.
+   Scriptable alternative (user-context token with `ZohoCliq.Channels.UPDATE`, live-verified EU): `POST /api/v2/channels/{channel_id}/bots` with `{"bot_id": "<bot internal b-... id>"}`. The unique name and a `bot_ids` array are rejected. The channel is created with `POST /api/v2/channels` (`{"name", "level": "private", "invite_only": true, "user_ids": [...]}`, scope `Channels.CREATE`); the response carries `channel_id` and `unique_name`. A `{"status":"Success"}` response proves only that the REST call succeeded — it does not prove inbound events will arrive.
 4. Read the current policy first and keep it:
 
 ```bash
@@ -153,12 +155,15 @@ openclaw config set channels.cliq.selfSenderIds '["<other-bot-internal-b-id>", "
    `ownSenderIds` holds this bot's internal `b-...` ID. `selfSenderIds` holds the internal IDs of the other workspace bots whose posts must not trigger this bot. Never put other bots in `ownSenderIds`.
 7. A gateway restart is needed only if the CLI says the changed field requires it. Valid config alone does not prove the route is live.
 
-Verify with one unmentioned message. Success is one reply from the intended bot. If nothing arrives, inspect the gateway log:
+Verify with one unmentioned message **posted from a real Cliq client as a human**. Success is one reply from the intended bot.
+
+> **Do not verify with a REST API or MCP message post.** Zoho does not trigger `participation_handler` for API-posted channel messages (including posts sent with a user-context token; matches Zoho community reports). The message appears in the channel, no webhook fires, and the gateway log stays empty even when every gate is configured correctly. Likewise, REST setup responses such as `{"status":"Success"}` from `/api/v2/channels/{channel_id}/bots` prove only that the API call succeeded, not that inbound events arrive. Do not substitute a bot-posted API message unless it is separately proven to trigger handlers (it does not today, and `ownSenderIds`/`selfSenderIds` suppress bot senders anyway).
+
+If nothing arrives from a real Cliq client post, inspect the gateway log:
 
 - No inbound log line at all: bot membership, `channel_participation`, or `participation_handler` is missing.
 - `inbound skipped: not_mentioned`: the webhook arrived, but this channel does not resolve `requireMention: false`.
 - A mention-only test uses the typeahead mention. It proves the mention route, not the unmentioned route.
-- Do not verify with a message posted through the REST API: API-posted messages do not trigger `participation_handler`, so the log stays empty even when everything is correct. Post the test message from a Cliq client.
 
 Keep `allowFrom` explicit when native commands should work without a mention. With explicit non-wildcard IDs, `commands.unmentioned` defaults to `allowlist`; `off` still requires a mention or reply for commands such as `/new`.
 

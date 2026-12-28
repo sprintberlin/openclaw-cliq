@@ -6,5 +6,5 @@
   2. **Zoho channel:** Bot must be added as a channel member.
   3. **OpenClaw config:** Channel unique name must be present in `channels.cliq.groups.<unique_name>` with `requireMention: false`.
 - **Diagnostic fingerprint:**
-  - Inbound webhook never hits Gateway ➔ `participation_handler` missing in Zoho Console, or bot is not in the channel.
+  - Inbound webhook never hits Gateway ➔ `participation_handler` missing in Zoho Console, bot is not in the channel, or the test message was posted via the REST API (see [learning 188](188-api-posted-channel-messages-skip-participation-handler.md)).
   - Gateway logs `[cliq] inbound skipped: not_mentioned` ➔ Handler fired, but channel lacks `requireMention: false` in Gateway config.
