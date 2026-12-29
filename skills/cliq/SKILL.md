@@ -167,7 +167,7 @@ openclaw config set channels.cliq.selfSenderIds '["<other-bot-internal-b-id>", "
 ```
 
    `ownSenderIds` holds this bot's internal `b-...` ID. `selfSenderIds` holds the internal IDs of the other workspace bots whose posts must not trigger this bot. Never put other bots in `ownSenderIds`.
-7. A gateway restart is needed only if the CLI says the changed field requires it. Valid config alone does not prove the route is live.
+7. Channel config hot-reloads by default. `saved but deferred` means saved: wait for the retry after active work ends. If still pending, run `openclaw plugins reload cliq --wait` after the active turn. Restart only if explicitly required.
 
 Verify with one unmentioned message **posted from a real Cliq client as a human**. Success is one reply from the intended bot.
 
