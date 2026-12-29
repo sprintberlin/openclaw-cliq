@@ -293,6 +293,31 @@ describe("cliqSecurityAuditCollector (SDK adapter)", () => {
     ).toEqual([]);
   });
 
+  it("does not emit secrets.plaintext when config has resolved literals and sourceConfig has SecretRefs (issue #425)", () => {
+    const resolvedCfg = cfgWith({
+      ...REFINED,
+      clientSecret: "literal-client-secret",
+      webhookSecret: "literal-webhook-secret",
+      refreshToken: "literal-refresh-token",
+    });
+    const sourceCfg = cfgWith({
+      ...REFINED,
+      clientSecret: { source: "env", provider: "default", id: "CLIQ_CLIENT_SECRET" },
+      webhookSecret: { source: "env", provider: "default", id: "CLIQ_WEBHOOK_SECRET" },
+      refreshToken: { source: "env", provider: "default", id: "CLIQ_REFRESH_TOKEN" },
+    });
+    const findings = cliqSecurityAuditCollector({
+      config: resolvedCfg,
+      sourceConfig: sourceCfg,
+      env: process.env,
+      stateDir: "/tmp/state",
+      configPath: "/tmp/openclaw.json",
+    });
+    expect(findings.map((f) => f.checkId)).not.toContain(
+      "channels.cliq.secrets.plaintext",
+    );
+  });
+
   it("never throws on a malformed section — degrades to []", () => {
     // A section whose allowFrom is a non-array, non-string garbage value
     // must not crash the collector (the SDK aborts the whole sweep on a
@@ -337,6 +362,77 @@ describe("channel security adapter delivery (issue #111)", () => {
     expect(findings.map((f) => f.checkId)).toContain(
       "channels.cliq.secrets.plaintext",
     );
+  });
+
+  it("does not emit secrets.plaintext when cfg has resolved literals and sourceConfig has SecretRefs (issue #425)", async () => {
+    const resolvedCfg = cfgWith({
+      clientId: "id",
+      clientSecret: "literal-client-secret",
+      botId: "bot",
+      webhookSecret: "literal-webhook-secret",
+      refreshToken: "literal-refresh-token",
+      dmPolicy: "allowlist",
+      allowFrom: ["user@example.com"],
+    });
+    const sourceCfg = cfgWith({
+      clientId: "id",
+      clientSecret: { source: "env", provider: "default", id: "CLIQ_CLIENT_SECRET" },
+      botId: "bot",
+      webhookSecret: { source: "env", provider: "default", id: "CLIQ_WEBHOOK_SECRET" },
+      refreshToken: { source: "env", provider: "default", id: "CLIQ_REFRESH_TOKEN" },
+      dmPolicy: "allowlist",
+      allowFrom: ["user@example.com"],
+    });
+    const collect = cliqPlugin.security?.collectAuditFindings as (
+      ctx: unknown,
+    ) => Promise<Array<{ checkId: string }>> | Array<{ checkId: string }>;
+    const findings = await collect({
+      cfg: resolvedCfg,
+      sourceConfig: sourceCfg,
+      accountId: null,
+      account: {},
+      orderedAccountIds: ["default"],
+      hasExplicitAccountPath: false,
+    });
+    expect(findings.map((f) => f.checkId)).not.toContain(
+      "channels.cliq.secrets.plaintext",
+    );
+  });
+
+  it("keeps non-plaintext checks on resolved cfg while checking plaintext against sourceConfig (issue #425)", async () => {
+    const resolvedCfg = cfgWith({
+      clientId: "id",
+      clientSecret: "literal-client-secret",
+      botId: "bot",
+      // webhookSecret missing in resolved cfg (e.g. unresolved ref)
+      dmPolicy: "open",
+      allowFrom: ["*"],
+    });
+    const sourceCfg = cfgWith({
+      clientId: "id",
+      clientSecret: { source: "env", provider: "default", id: "CLIQ_CLIENT_SECRET" },
+      botId: "bot",
+      webhookSecret: { source: "env", provider: "default", id: "CLIQ_WEBHOOK_SECRET" },
+      dmPolicy: "allowlist",
+      allowFrom: ["user@example.com"],
+    });
+    const collect = cliqPlugin.security?.collectAuditFindings as (
+      ctx: unknown,
+    ) => Promise<Array<{ checkId: string }>> | Array<{ checkId: string }>;
+    const findings = await collect({
+      cfg: resolvedCfg,
+      sourceConfig: sourceCfg,
+      accountId: null,
+      account: {},
+      orderedAccountIds: ["default"],
+      hasExplicitAccountPath: false,
+    });
+    const ids = findings.map((f) => f.checkId);
+    expect(ids).not.toContain("channels.cliq.secrets.plaintext");
+    expect(ids).toContain("channels.cliq.webhook_secret.missing");
+    expect(ids).toContain("channels.cliq.dm_policy.open");
+    expect(ids).toContain("channels.cliq.allow_from.wildcard");
+    expect(ids).toContain("channels.cliq.session_scope.shared");
   });
 
   it("returns no findings through the adapter for an unconfigured channel", async () => {

@@ -387,7 +387,10 @@ export const cliqPlugin = createChatChannelPlugin<ResolvedCliqAccount, CliqStatu
       defaultPolicy: "allowlist",
     },
     collectAuditFindings: (ctx) =>
-      collectCliqSecurityAuditFindings({ cfg: ctx.cfg }),
+      collectCliqSecurityAuditFindings({
+        cfg: ctx.cfg,
+        sourceConfig: ctx.sourceConfig,
+      }),
   },
 
   threading: cliqThreadingAdapter,
