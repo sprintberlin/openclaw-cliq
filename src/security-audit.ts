@@ -109,9 +109,15 @@ function classifySecretField(
  * The collector is registered with the gateway via
  * `api.registerSecurityAuditCollector` in `registerFull`, and is invoked by
  * `openclaw security audit` (and any tooling that consumes the security-audit
- * runtime). It receives the resolved config and must return a list of
- * findings — never throw (a thrown collector would abort the whole audit
- * sweep; degrade to `[]` on any unexpected shape).
+ * runtime). It receives the resolved config (`cfg`) and optionally the
+ * pre-resolve config as stored on disk (`sourceConfig`), and must return a
+ * list of findings — never throw (a thrown collector would abort the whole
+ * audit sweep; degrade to `[]` on any unexpected shape).
+ *
+ * Non-plaintext checks read the resolved `cfg` so they reflect what the
+ * running gateway sees; `channels.cliq.secrets.plaintext` reads `sourceConfig`
+ * (falling back to `cfg` when absent) so SecretRefs resolved to literal values
+ * are not misclassified as plaintext literals on disk.
  *
  * Findings emitted:
  *
@@ -139,109 +145,119 @@ function classifySecretField(
  */
 export function collectCliqSecurityAuditFindings(params: {
   cfg: OpenClawConfig;
+  sourceConfig?: OpenClawConfig;
 }): CliqSecurityAuditFinding[] {
   const section = readCliqSection(params.cfg);
-  if (!section) return [];
+  const sourceCfg = params.sourceConfig ?? params.cfg;
+  const sourceSection = readCliqSection(sourceCfg);
+  if (!section && !sourceSection) return [];
   const findings: CliqSecurityAuditFinding[] = [];
 
-  const webhookSecretValue = section.webhookSecret;
-  const webhookSecretMissing =
-    classifySecretField(webhookSecretValue, readSecretsDefaults(params.cfg)) ===
-    "missing";
-  if (webhookSecretMissing) {
-    findings.push({
-      checkId: "channels.cliq.webhook_secret.missing",
-      severity: "critical",
-      title: "Cliq webhook secret is not configured",
-      detail:
-        'channels.cliq.webhookSecret is unset. The plugin fails closed: /cliq/webhook returns 503 and never dispatches an agent turn until a shared secret is configured. The webhook is the trust boundary and inbound Cliq delivery remains disabled without it.',
-      remediation:
-        "Set channels.cliq.webhookSecret to a high-entropy shared secret (preferably as a SecretRef — run `openclaw secrets apply`), and configure the Deluge bot handler to send it in the x-cliq-webhook-secret header.",
+  if (section) {
+    const webhookSecretValue = section.webhookSecret;
+    const webhookSecretMissing =
+      classifySecretField(webhookSecretValue, readSecretsDefaults(params.cfg)) ===
+      "missing";
+    if (webhookSecretMissing) {
+      findings.push({
+        checkId: "channels.cliq.webhook_secret.missing",
+        severity: "critical",
+        title: "Cliq webhook secret is not configured",
+        detail:
+          'channels.cliq.webhookSecret is unset. The plugin fails closed: /cliq/webhook returns 503 and never dispatches an agent turn until a shared secret is configured. The webhook is the trust boundary and inbound Cliq delivery remains disabled without it.',
+        remediation:
+          "Set channels.cliq.webhookSecret to a high-entropy shared secret (preferably as a SecretRef — run `openclaw secrets apply`), and configure the Deluge bot handler to send it in the x-cliq-webhook-secret header.",
+      });
+    }
+
+    const allowFrom = asStringArray(section.allowFrom);
+    const { downgradeToInfo, extraFindings } = trustedOrganizationAuditAdjustments({
+      cfg: params.cfg,
     });
+
+    if (hasSharedDmSessionRisk({ cfg: params.cfg, section })) {
+      findings.push({
+        checkId: "channels.cliq.session_scope.shared",
+        severity: "critical",
+        title: "Cliq DMs from multiple users share one OpenClaw session",
+        detail: SHARED_DM_SCOPE_WARNING,
+        remediation:
+          "Set session.dmScope to per-channel-peer (or per-account-channel-peer when several Cliq accounts must be isolated too), restart the gateway, and verify the effective scope with `openclaw cliq doctor`.",
+      });
+    }
+
+    if (isWildcardAllowFrom(allowFrom)) {
+      findings.push({
+        checkId: "channels.cliq.allow_from.wildcard",
+        severity: downgradeToInfo ? "info" : "critical",
+        title: downgradeToInfo
+          ? "Cliq allowFrom contains a wildcard (acknowledged trusted-organization deployment)"
+          : "Cliq allowFrom contains a wildcard",
+        detail: downgradeToInfo
+          ? 'channels.cliq.allowFrom contains "*", and trustedOrganization.acknowledged records this as a deliberate trusted-organization deployment. Zoho Cliq webhook payloads carry no signed tenant identifier, so the enforced boundary is the webhookSecret-verified transport plus the bot installation context — not per-request organization verification.'
+          : 'channels.cliq.allowFrom contains "*". Under dmPolicy "open" this is the default-allow footgun; under dmPolicy "allowlist" it silently makes the allowlist a no-op. Any Cliq user can drive the agent (issue commands, run tools, read sessions).',
+        ...(downgradeToInfo
+          ? {}
+          : {
+              remediation:
+                'Replace "*" with explicit sender ids (Zoho user ids / bot unique names), switch to dmPolicy "pairing", or — for an intentionally organization-wide deployment — set channels.cliq.trustedOrganization.acknowledged: true via `openclaw setup`.',
+            }),
+      });
+    }
+
+    findings.push(...extraFindings);
+
+    const dmPolicy =
+      typeof section.dmPolicy === "string" ? section.dmPolicy : "allowlist";
+    if (dmPolicy === "open") {
+      findings.push({
+        checkId: "channels.cliq.dm_policy.open",
+        severity: downgradeToInfo ? "info" : "warn",
+        title: downgradeToInfo
+          ? "Cliq DM policy is open (acknowledged trusted-organization deployment)"
+          : "Cliq DM policy is open",
+        detail: downgradeToInfo
+          ? 'channels.cliq.dmPolicy is "open" and trustedOrganization.acknowledged records this as a deliberate organization-wide policy. Zoho Cliq webhook payloads carry no signed tenant identifier; the enforced boundary is the webhookSecret-verified transport plus the bot installation context.'
+          : 'channels.cliq.dmPolicy is "open". Any Cliq user can DM the bot and drive the agent without an allowlist. This is an explicit operator opt-in — pair it with a tight allowFrom, or switch to "allowlist" / "pairing" if the bot is reachable from outside a trusted workspace.',
+        ...(downgradeToInfo
+          ? {}
+          : {
+              remediation:
+                'Set channels.cliq.dmPolicy to "allowlist" and populate allowFrom with known sender ids, or to "pairing" to approve senders interactively. Keep "open" only for workspace-internal bots, and set trustedOrganization.acknowledged: true via `openclaw setup` if that is the intended policy.',
+            }),
+      });
+    }
   }
 
-  const allowFrom = asStringArray(section.allowFrom);
-  const { downgradeToInfo, extraFindings } = trustedOrganizationAuditAdjustments({
-    cfg: params.cfg,
-  });
-
-  if (hasSharedDmSessionRisk({ cfg: params.cfg, section })) {
-    findings.push({
-      checkId: "channels.cliq.session_scope.shared",
-      severity: "critical",
-      title: "Cliq DMs from multiple users share one OpenClaw session",
-      detail: SHARED_DM_SCOPE_WARNING,
-      remediation:
-        "Set session.dmScope to per-channel-peer (or per-account-channel-peer when several Cliq accounts must be isolated too), restart the gateway, and verify the effective scope with `openclaw cliq doctor`.",
-    });
-  }
-
-  if (isWildcardAllowFrom(allowFrom)) {
-    findings.push({
-      checkId: "channels.cliq.allow_from.wildcard",
-      severity: downgradeToInfo ? "info" : "critical",
-      title: downgradeToInfo
-        ? "Cliq allowFrom contains a wildcard (acknowledged trusted-organization deployment)"
-        : "Cliq allowFrom contains a wildcard",
-      detail: downgradeToInfo
-        ? 'channels.cliq.allowFrom contains "*", and trustedOrganization.acknowledged records this as a deliberate trusted-organization deployment. Zoho Cliq webhook payloads carry no signed tenant identifier, so the enforced boundary is the webhookSecret-verified transport plus the bot installation context — not per-request organization verification.'
-        : 'channels.cliq.allowFrom contains "*". Under dmPolicy "open" this is the default-allow footgun; under dmPolicy "allowlist" it silently makes the allowlist a no-op. Any Cliq user can drive the agent (issue commands, run tools, read sessions).',
-      ...(downgradeToInfo
-        ? {}
-        : {
-            remediation:
-              'Replace "*" with explicit sender ids (Zoho user ids / bot unique names), switch to dmPolicy "pairing", or — for an intentionally organization-wide deployment — set channels.cliq.trustedOrganization.acknowledged: true via `openclaw setup`.',
-          }),
-    });
-  }
-
-  findings.push(...extraFindings);
-
-  const dmPolicy =
-    typeof section.dmPolicy === "string" ? section.dmPolicy : "allowlist";
-  if (dmPolicy === "open") {
-    findings.push({
-      checkId: "channels.cliq.dm_policy.open",
-      severity: downgradeToInfo ? "info" : "warn",
-      title: downgradeToInfo
-        ? "Cliq DM policy is open (acknowledged trusted-organization deployment)"
-        : "Cliq DM policy is open",
-      detail: downgradeToInfo
-        ? 'channels.cliq.dmPolicy is "open" and trustedOrganization.acknowledged records this as a deliberate organization-wide policy. Zoho Cliq webhook payloads carry no signed tenant identifier; the enforced boundary is the webhookSecret-verified transport plus the bot installation context.'
-        : 'channels.cliq.dmPolicy is "open". Any Cliq user can DM the bot and drive the agent without an allowlist. This is an explicit operator opt-in — pair it with a tight allowFrom, or switch to "allowlist" / "pairing" if the bot is reachable from outside a trusted workspace.',
-      ...(downgradeToInfo
-        ? {}
-        : {
-            remediation:
-              'Set channels.cliq.dmPolicy to "allowlist" and populate allowFrom with known sender ids, or to "pairing" to approve senders interactively. Keep "open" only for workspace-internal bots, and set trustedOrganization.acknowledged: true via `openclaw setup` if that is the intended policy.',
-          }),
-    });
-  }
-
-  const defaults = readSecretsDefaults(params.cfg);
-  const plaintextSecrets: string[] = [];
-  if (classifySecretField(section.clientSecret, defaults) === "plaintext") {
-    plaintextSecrets.push("clientSecret");
-  }
-  if (classifySecretField(section.webhookSecret, defaults) === "plaintext") {
-    plaintextSecrets.push("webhookSecret");
-  }
-  if (classifySecretField(section.refreshToken, defaults) === "plaintext") {
-    plaintextSecrets.push("refreshToken");
-  }
-  if (plaintextSecrets.length > 0) {
-    findings.push({
-      checkId: "channels.cliq.secrets.plaintext",
-      severity: "warn",
-      title: "Cliq secret fields are stored as plaintext in config",
-      detail: `The following Cliq secret field${
-        plaintextSecrets.length > 1 ? "s are" : " is"
-      } stored as a literal string in openclaw.json: ${plaintextSecrets.join(
-        ", ",
-      )}. A literal secret is committed to disk (and to source control if the config is tracked), and is exposed to anyone who can read the config file.`,
-      remediation:
-        "Run `openclaw secrets apply` to rewrite each plaintext secret into an env / file / exec-backed SecretRef, or set them as SecretRef objects manually (see `openclaw secrets --help`).",
-    });
+  // Classify plaintext secret storage against the pre-resolve source config
+  // (when supplied) so SecretRefs replaced with literals by secret resolution
+  // are not misreported as plaintext values in openclaw.json.
+  if (sourceSection) {
+    const defaults = readSecretsDefaults(sourceCfg);
+    const plaintextSecrets: string[] = [];
+    if (classifySecretField(sourceSection.clientSecret, defaults) === "plaintext") {
+      plaintextSecrets.push("clientSecret");
+    }
+    if (classifySecretField(sourceSection.webhookSecret, defaults) === "plaintext") {
+      plaintextSecrets.push("webhookSecret");
+    }
+    if (classifySecretField(sourceSection.refreshToken, defaults) === "plaintext") {
+      plaintextSecrets.push("refreshToken");
+    }
+    if (plaintextSecrets.length > 0) {
+      findings.push({
+        checkId: "channels.cliq.secrets.plaintext",
+        severity: "warn",
+        title: "Cliq secret fields are stored as plaintext in config",
+        detail: `The following Cliq secret field${
+          plaintextSecrets.length > 1 ? "s are" : " is"
+        } stored as a literal string in openclaw.json: ${plaintextSecrets.join(
+          ", ",
+        )}. A literal secret is committed to disk (and to source control if the config is tracked), and is exposed to anyone who can read the config file.`,
+        remediation:
+          "Run `openclaw secrets apply` to rewrite each plaintext secret into an env / file / exec-backed SecretRef, or set them as SecretRef objects manually (see `openclaw secrets --help`).",
+      });
+    }
   }
 
   return findings;
@@ -252,11 +268,13 @@ export function collectCliqSecurityAuditFindings(params: {
  * `OpenClawPluginSecurityAuditContext` (`{ config, sourceConfig, env,
  * stateDir, configPath }`) to our pure `collectCliqSecurityAuditFindings`.
  *
- * The Cliq checks are pure config reads (no network, no env resolution), so
- * `sourceConfig` (the pre-resolve config) and `config` (the resolved config)
- * produce identical findings; we read `config` to match what the running
- * gateway sees. Never throws — a thrown collector would abort the entire
- * security sweep.
+ * `config` (resolved) and `sourceConfig` (pre-resolve on-disk config) diverge
+ * once secret resolution replaces SecretRefs with literal values: non-plaintext
+ * checks read `config` to match what the running gateway sees, while
+ * `channels.cliq.secrets.plaintext` reads `sourceConfig` (falling back to
+ * `config` when omitted) so ref-backed secrets are not misclassified as
+ * plaintext. Never throws — a thrown collector would abort the entire security
+ * sweep.
  */
 export function cliqSecurityAuditCollector(ctx: {
   config: OpenClawConfig;
@@ -266,7 +284,10 @@ export function cliqSecurityAuditCollector(ctx: {
   configPath?: string;
 }): CliqSecurityAuditFinding[] {
   try {
-    return collectCliqSecurityAuditFindings({ cfg: ctx.config });
+    return collectCliqSecurityAuditFindings({
+      cfg: ctx.config,
+      sourceConfig: ctx.sourceConfig,
+    });
   } catch {
     return [];
   }
