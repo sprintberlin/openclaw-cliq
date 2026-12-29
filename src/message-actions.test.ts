@@ -1491,3 +1491,151 @@ describe("cliqMessageActions.handleAction", () => {
     }
   });
 });
+
+describe("cliqMessageActions DM edit chatId resolution (issue #419)", () => {
+  async function withIsolatedState(
+    fn: (client: FakeClient, account: ResolvedCliqAccount) => Promise<void>,
+  ): Promise<void> {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { setCliqClientRegistry, CliqClientRegistry } = await import("./runtime-api.js");
+    const prevStateDir = process.env.OPENCLAW_STATE_DIR;
+    const stateDir = mkdtempSync(join(tmpdir(), "cliq-msg-actions-419-"));
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    const client = makeFakeClient();
+    client.sendMessage = vi.fn(async (o: { to: string; text: string; isDm?: boolean }) => {
+      client.sends.push(o);
+      return {
+        messageId: "1798474015714 24652522466",
+        chatId: o.isDm ? "CT_1345377160839547777_20098818989-B2" : undefined,
+      };
+    });
+    const account = makeAccount({ refreshToken: "rt" });
+    const reg = new CliqClientRegistry();
+    (reg as unknown as { getOrCreate: () => CliqClientLike }).getOrCreate = () => client;
+    setCliqClientRegistry(reg);
+    try {
+      await fn(client, account);
+    } finally {
+      setCliqClientRegistry(null);
+      if (prevStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+      else process.env.OPENCLAW_STATE_DIR = prevStateDir;
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  it("resolveChatIdForAction accepts native CT_ chat ids directly without channel lookup", async () => {
+    const client = makeFakeClient();
+    expect(
+      await resolveChatIdForAction(client, { to: "CT_1345377160839547777_20098818989-B2" }),
+    ).toBe("CT_1345377160839547777_20098818989-B2");
+    expect(
+      await resolveChatIdForAction(client, { to: "chat:CT_1345377160839547777_20098818989-B2" }),
+    ).toBe("CT_1345377160839547777_20098818989-B2");
+    expect(
+      await resolveChatIdForAction(client, { to: "cliq:chat:CT_1345377160839547777_20098818989-B2" }),
+    ).toBe("CT_1345377160839547777_20098818989-B2");
+    expect(client.chatIdResolves).toHaveLength(0);
+  });
+
+  it("records chatId on DM send so a subsequent CLI-style edit with -t user:<id> succeeds", async () => {
+    await withIsolatedState(async (client, account) => {
+      const cfg = makeCfg(account);
+      const sent = await cliqMessageActions.handleAction!({
+        channel: "cliq",
+        action: "send",
+        cfg,
+        params: { to: "user:20098818989", message: "v1" },
+        accountId: null,
+      });
+      expect(sent.details).toMatchObject({
+        action: "send",
+        messageId: "1798474015714 24652522466",
+        chatId: "CT_1345377160839547777_20098818989-B2",
+      });
+
+      const edited = await cliqMessageActions.handleAction!({
+        channel: "cliq",
+        action: "edit",
+        cfg,
+        params: {
+          to: "user:20098818989",
+          messageId: "1798474015714 24652522466",
+          message: "v2",
+        },
+        accountId: null,
+      });
+      expect(edited.details).toMatchObject({
+        action: "edit",
+        chatId: "CT_1345377160839547777_20098818989-B2",
+        messageId: "1798474015714 24652522466",
+      });
+      expect(client.edits).toEqual([
+        {
+          chatId: "CT_1345377160839547777_20098818989-B2",
+          messageId: "1798474015714 24652522466",
+          text: "v2",
+        },
+      ]);
+
+      // Different user cannot reuse another user's recorded DM chat id.
+      const wrongUser = await cliqMessageActions.handleAction!({
+        channel: "cliq",
+        action: "edit",
+        cfg,
+        params: {
+          to: "user:99999999999",
+          messageId: "1798474015714 24652522466",
+          message: "nope",
+        },
+        accountId: null,
+      });
+      expect(wrongUser.details).toMatchObject({ status: "failed" });
+      expect(client.edits).toHaveLength(1);
+    });
+  });
+
+  it("allows CLI-style edit with -t CT_<chatId> directly without a prior local send", async () => {
+    await withIsolatedState(async (client, account) => {
+      const edited = await cliqMessageActions.handleAction!({
+        channel: "cliq",
+        action: "edit",
+        cfg: makeCfg(account),
+        params: {
+          to: "CT_direct_chat_1",
+          messageId: "m-unrecorded",
+          message: "v2",
+        },
+        accountId: null,
+      });
+      expect(edited.details).toMatchObject({
+        action: "edit",
+        chatId: "CT_direct_chat_1",
+        messageId: "m-unrecorded",
+      });
+      expect(client.chatIdResolves).toHaveLength(0);
+    });
+  });
+  it("keeps read strictly separate from the DM edit message-to-chatId store", async () => {
+    await withIsolatedState(async (client, account) => {
+      const cfg = makeCfg(account);
+      await cliqMessageActions.handleAction!({
+        channel: "cliq",
+        action: "send",
+        cfg,
+        params: { to: "user:20098818989", message: "v1" },
+        accountId: null,
+      });
+      const readRes = await cliqMessageActions.handleAction!({
+        channel: "cliq",
+        action: "read",
+        cfg,
+        params: { to: "user:20098818989", messageId: "1798474015714 24652522466" },
+        accountId: null,
+      });
+      expect(readRes.details).toMatchObject({ status: "failed" });
+      expect(client.reads).toHaveLength(0);
+    });
+  });
+});

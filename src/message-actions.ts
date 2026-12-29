@@ -43,6 +43,11 @@ import { markdownToCliq } from "./markdown.js";
 import { notifyCliqToolSend } from "./activity.js";
 import { resolveCliqClient } from "./runtime-api.js";
 import { resolveChannelReadAuthorityCapture, type ChannelReadAssertion } from "./sdk-compat.js";
+import { isCliqChatId } from "./heartbeat.js";
+import {
+  readCliqDmMessageChatId,
+  recordCliqDmMessageChatId,
+} from "./dm-message-chat-store.js";
 import {
   presentationToCliqCard,
   simpleButtonsToCliqButtons,
@@ -300,13 +305,18 @@ function errorResult(message: string): AgentToolResult<unknown> {
 /**
  * Resolve the chat id for an edit/delete/read action. Resolution order:
  *   1. Explicit `chatId` param (agent-supplied) — always wins.
- *   2. `to` route target prefixed `cliq:channel:` / `cliq:chat:` → resolve
- *      the channel unique name → chat id via `CliqClient.resolveChannelChatId`
- *      (cached per client).
- *   3. `to` prefixed `cliq:user:` / `cliq:dm:` → no resolution path (DM chat
- *      ids are per-user-pair); returns `undefined` and the caller surfaces a
- *      "chatId required" error to the agent.
- *   4. Bare `to` with no prefix → treated as a channel unique name (matches
+ *   2. `to` / `channelId` whose normalized id is a native Cliq chat id
+ *      (`CT_xxx`, e.g. `-t CT_...` or `-t chat:CT_...` on the CLI) — used
+ *      directly without a channel lookup.
+ *   3. `to` prefixed `cliq:channel:` / `cliq:chat:` → resolve the channel
+ *      unique name → chat id via `CliqClient.resolveChannelChatId` (cached per
+ *      client).
+ *   4. `to` prefixed `cliq:user:` / `cliq:dm:` → when the caller opts into
+ *      `lookupDmMessageChatId` (edit) and passes `messageId`, check the
+ *      bounded DM message→chat store populated on outbound sends to that user
+ *      on the same account (issue #419). Otherwise returns `undefined` and the
+ *      caller surfaces a "chatId required" error.
+ *   5. Bare `to` with no prefix → treated as a channel unique name (matches
  *      the outbound `normalizeCliqRouteTarget` default).
  *
  * Never throws — a resolution failure becomes an agent-visible error so the
@@ -316,13 +326,27 @@ async function resolveChatIdForAction(
   client: Pick<CliqClientLike, "resolveChannelChatId">,
   params: Record<string, unknown>,
   assertReadCurrent?: ChannelReadAssertion,
+  opts?: { accountId?: string | null; lookupDmMessageChatId?: boolean },
 ): Promise<string | undefined> {
   const explicit = readString(params, "chatId");
   if (explicit) return explicit;
   const to = readString(params, "to") ?? readString(params, "channelId");
   if (!to) return undefined;
   const target = normalizeCliqRouteTarget(to);
-  if (target.isDm) return undefined; // DM chat ids cannot be resolved from a user id
+  if (target.isDm) {
+    if (opts?.lookupDmMessageChatId) {
+      const messageId = readString(params, "messageId");
+      if (messageId) {
+        return readCliqDmMessageChatId({
+          accountId: opts.accountId,
+          userId: target.to,
+          messageId,
+        });
+      }
+    }
+    return undefined; // DM chat ids cannot be resolved from a user id alone
+  }
+  if (isCliqChatId(target.to)) return target.to;
   return (await client.resolveChannelChatId(target.to, assertReadCurrent)) ?? undefined;
 }
 
@@ -424,6 +448,7 @@ async function handleFormSend(
   to: string,
   form: CliqFormInput,
   params: Record<string, unknown>,
+  accountId?: string | null,
 ): Promise<AgentToolResult<unknown>> {
   const cards = renderCliqFormCards(form);
   if (cards.length === 0) {
@@ -451,6 +476,14 @@ async function handleFormSend(
         buttons: spec.buttons ?? [],
         ...(spec.theme ? { theme: spec.theme } : {}),
       });
+      if (target.isDm && result.messageId && result.chatId) {
+        recordCliqDmMessageChatId({
+          accountId,
+          userId: target.to,
+          messageId: result.messageId,
+          chatId: result.chatId,
+        });
+      }
       posted.push(result);
     } catch (err) {
       lastError = err;
@@ -635,6 +668,14 @@ async function handleSend(
         text: rich,
         attachment,
       });
+      if (target.isDm && result.messageId && result.chatId) {
+        recordCliqDmMessageChatId({
+          accountId: mediaCtx?.accountId ?? null,
+          userId: target.to,
+          messageId: result.messageId,
+          chatId: result.chatId,
+        });
+      }
       notifyCliqToolSend({
         accountId: mediaCtx?.accountId ?? null,
         to: target.to,
@@ -656,7 +697,7 @@ async function handleSend(
     }
   }
   if (formInput) {
-    return handleFormSend(client, to, formInput, params);
+    return handleFormSend(client, to, formInput, params, mediaCtx?.accountId ?? null);
   }
   if (isPoll && pollOptions.length < 2) {
     return errorResult(
@@ -708,6 +749,14 @@ async function handleSend(
               isDm: target.isDm,
               text: rich ?? "",
             });
+    if (target.isDm && result.messageId && result.chatId) {
+      recordCliqDmMessageChatId({
+        accountId: mediaCtx?.accountId ?? null,
+        userId: target.to,
+        messageId: result.messageId,
+        chatId: result.chatId,
+      });
+    }
     notifyCliqToolSend({
       accountId: mediaCtx?.accountId ?? null,
       to: target.to,
@@ -734,15 +783,19 @@ async function handleSend(
 async function handleEdit(
   client: CliqClientLike,
   params: Record<string, unknown>,
+  accountId?: string | null,
 ): Promise<AgentToolResult<unknown>> {
   const messageId = readString(params, "messageId");
   const message = readString(params, "message");
   if (!messageId) return errorResult("`messageId` is required for edit.");
   if (!message) return errorResult("`message` (new text) is required for edit.");
-  const chatId = await resolveChatIdForAction(client, params);
+  const chatId = await resolveChatIdForAction(client, params, undefined, {
+    accountId,
+    lookupDmMessageChatId: true,
+  });
   if (!chatId) {
     return errorResult(
-      "`chatId` could not be resolved — pass `chatId` explicitly (DM chat ids are per-user-pair and cannot be resolved from a user id).",
+      "`chatId` could not be resolved — pass `chatId` explicitly (or `-t <CT_chatId>` on the CLI; DM chat ids are per-user-pair and can only be inferred for messages previously sent to that user by this plugin).",
     );
   }
   const rich = markdownToCliq(message);
@@ -992,7 +1045,7 @@ export const cliqMessageActions: ChannelMessageActionAdapter & {
             accountId: ctx.accountId,
           });
         case "edit":
-          return await handleEdit(client, params);
+          return await handleEdit(client, params, account.accountId);
         case "delete":
         case "unsend":
           return await handleDelete(client, params);
