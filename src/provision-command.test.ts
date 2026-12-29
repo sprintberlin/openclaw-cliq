@@ -163,6 +163,118 @@ describe("cliq provision command (issue #246)", () => {
     });
   });
 
+  it("resolves existing SecretRefs for a dry run without CLIQ_* env or flags (issue #429)", async () => {
+    await withEnv({}, async () => {
+      const { deps, lines, errors, provision, mutateConfigFile } = runDeps();
+      const clientRef = { source: "env", provider: "default", id: "PPS_CLIQ_CLIENT_SECRET" };
+      const webhookRef = { source: "env", provider: "default", id: "PPS_CLIQ_WEBHOOK_SECRET" };
+      process.env.PPS_CLIQ_CLIENT_SECRET = "client-secret-from-ref";
+      process.env.PPS_CLIQ_WEBHOOK_SECRET = "webhook-secret-from-ref";
+      try {
+        const code = await runCliqProvisionCommand(
+          {
+            cfg: { channels: { cliq: { clientId: "cid", clientSecret: clientRef, webhookSecret: webhookRef } } } as never,
+            botId: "aura",
+            provisionHandlers: true,
+            publicWebhookUrl: "https://x.example.com/cliq/webhook",
+          },
+          deps,
+        );
+        expect(code).toBe(1);
+        expect(errors.join("\n")).not.toMatch(/Missing required inputs/);
+        expect(provision).toHaveBeenCalledWith(
+          expect.objectContaining({
+            dryRun: true,
+            account: expect.objectContaining({
+              clientSecret: "client-secret-from-ref",
+              webhookSecret: "webhook-secret-from-ref",
+            }),
+          }),
+        );
+        expect(mutateConfigFile).not.toHaveBeenCalled();
+        expect(lines.join("\n")).not.toContain("client-secret-from-ref");
+        expect(lines.join("\n")).not.toContain("webhook-secret-from-ref");
+      } finally {
+        delete process.env.PPS_CLIQ_CLIENT_SECRET;
+        delete process.env.PPS_CLIQ_WEBHOOK_SECRET;
+      }
+    });
+  });
+
+  it("--yes keeps an operator-authored SecretRef and does not claim new env names (issue #429)", async () => {
+    await withEnv({}, async () => {
+      const { deps, lines } = runDeps();
+      let written: Record<string, unknown> = {};
+      deps.mutateConfigFile = async ({ mutate }) => {
+        const draft = { channels: { cliq: {} } } as never;
+        mutate(draft);
+        written = draft as unknown as Record<string, unknown>;
+      };
+      const ref = { source: "env", provider: "default", id: "CUSTOM_CLIQ_CLIENT_SECRET" };
+      process.env.CUSTOM_CLIQ_CLIENT_SECRET = "client-secret-from-ref";
+      process.env.PPS_CLIQ_WEBHOOK_SECRET = "webhook-secret-from-ref";
+      try {
+        const code = await runCliqProvisionCommand(
+          {
+            cfg: {
+              channels: {
+                cliq: {
+                  clientId: "cid",
+                  clientSecret: ref,
+                  webhookSecret: { source: "env", provider: "default", id: "PPS_CLIQ_WEBHOOK_SECRET" },
+                },
+              },
+            } as never,
+            botId: "aura",
+            publicWebhookUrl: "https://x.example.com/cliq/webhook",
+            yes: true,
+          },
+          deps,
+        );
+        expect(code).toBe(0);
+        const cliq = (written.channels as Record<string, Record<string, unknown>>).cliq;
+        expect(cliq.clientSecret).toEqual(ref);
+        expect(cliq.webhookSecret).toEqual({ source: "env", provider: "default", id: "PPS_CLIQ_WEBHOOK_SECRET" });
+        expect(JSON.stringify(written)).not.toMatch(/client-secret-from-ref|webhook-secret-from-ref/);
+        expect(lines.join("\n")).not.toMatch(/Provide these to the gateway service/);
+      } finally {
+        delete process.env.CUSTOM_CLIQ_CLIENT_SECRET;
+        delete process.env.PPS_CLIQ_WEBHOOK_SECRET;
+      }
+    });
+  });
+
+  it("--yes still converts a freshly supplied CLIQ_* env secret into the canonical SecretRef", async () => {
+    await withEnv({ CLIQ_WEBHOOK_SECRET: "fresh-webhook-secret" }, async () => {
+      const { deps } = runDeps();
+      let written: Record<string, unknown> = {};
+      deps.mutateConfigFile = async ({ mutate }) => {
+        const draft = { channels: { cliq: {} } } as never;
+        mutate(draft);
+        written = draft as unknown as Record<string, unknown>;
+      };
+      const clientRef = { source: "env", provider: "default", id: "PPS_CLIQ_CLIENT_SECRET" };
+      process.env.PPS_CLIQ_CLIENT_SECRET = "client-secret-from-ref";
+      try {
+        const code = await runCliqProvisionCommand(
+          {
+            cfg: { channels: { cliq: { clientId: "cid", clientSecret: clientRef } } } as never,
+            botId: "aura",
+            publicWebhookUrl: "https://x.example.com/cliq/webhook",
+            yes: true,
+          },
+          deps,
+        );
+        expect(code).toBe(0);
+        const cliq = (written.channels as Record<string, Record<string, unknown>>).cliq;
+        expect(cliq.clientSecret).toEqual(clientRef);
+        expect(cliq.webhookSecret).toEqual({ source: "env", provider: "default", id: "CLIQ_WEBHOOK_SECRET" });
+      } finally {
+        delete process.env.PPS_CLIQ_CLIENT_SECRET;
+      }
+    });
+  });
+
   it("does not persist config if atomic mutation fails", async () => {
     await withEnv({ CLIQ_CLIENT_ID: "cid", CLIQ_CLIENT_SECRET: "client-secret", CLIQ_WEBHOOK_SECRET: "webhook-secret" }, async () => {
       const { deps, errors } = runDeps();

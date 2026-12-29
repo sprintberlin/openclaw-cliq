@@ -174,7 +174,7 @@ function patchCliqSection(
  * stored representation exactly". `applyCliqCredentials` drops it rather than
  * writing it, so a structured ref survives a rerun untouched.
  */
-const KEEP_CONFIGURED_SECRET = "\u0000cliq-keep-configured-secret";
+export const KEEP_CONFIGURED_SECRET = "\u0000cliq-keep-configured-secret";
 
 export interface CliqSetupCredentials {
   clientId?: string;
