@@ -19,6 +19,7 @@ import {
 } from "./mentions.js";
 import { markdownToCliq } from "./markdown.js";
 import { resolveCliqClient } from "./runtime-api.js";
+import { recordCliqDmMessageChatId } from "./dm-message-chat-store.js";
 import { cliqHeartbeatAdapter } from "./heartbeat.js";
 import { cliqStatusAdapter, type CliqStatusProbe } from "./status.js";
 import { cliqDirectoryAdapter } from "./directory.js";
@@ -420,6 +421,14 @@ export const cliqPlugin = createChatChannelPlugin<ResolvedCliqAccount, CliqStatu
             isDm: target.isDm,
             text: richText,
           });
+          if (target.isDm && result.messageId && result.chatId) {
+            recordCliqDmMessageChatId({
+              accountId: account.accountId,
+              userId: target.to,
+              messageId: result.messageId,
+              chatId: result.chatId,
+            });
+          }
           return {
             messageId: result.messageId ?? "unknown",
             to: ctx.to,
@@ -435,6 +444,14 @@ export const cliqPlugin = createChatChannelPlugin<ResolvedCliqAccount, CliqStatu
               isDm: target.isDm,
               text: ctx.text,
             });
+            if (target.isDm && result.messageId && result.chatId) {
+              recordCliqDmMessageChatId({
+                accountId: account.accountId,
+                userId: target.to,
+                messageId: result.messageId,
+                chatId: result.chatId,
+              });
+            }
             return {
               messageId: result.messageId ?? "unknown",
               to: ctx.to,

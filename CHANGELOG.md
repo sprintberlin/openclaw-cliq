@@ -36,6 +36,8 @@ publish workflow extracts the matching section as the release notes (see
 
 ### Fixed
 
+- Fix `openclaw message edit --channel cliq` on DMs where the OpenClaw core CLI offers no `--chat-id` flag ([#419](https://github.com/sprintberlin/openclaw-cliq/issues/419)): outbound DM sends now record the returned `CT_...` `chatId` in a bounded, mode-600 state file (`<stateDir>/cliq/dm-message-chats.json`, 500-entry cap, 30-day TTL, keyed by SHA-256 of `accountId`, `userId`, and `messageId`) so a subsequent `openclaw message edit --channel cliq -t user:<id> --message-id <id>` resolves the DM chat automatically without cross-user or cross-account leakage. Also accept native `CT_...` / `chat:CT_...` chat ids directly via `-t` without hitting `channelsbyname`, and clarify the missing-`chatId` error message on `edit`. History reads (`action=read`) remain unaffected and keep requiring an explicit `chatId` for DMs. No new config field or OAuth scope.
+
 - Close remaining inbound image/file caption and attachment gaps ([#413](https://github.com/sprintberlin/openclaw-cliq/issues/413)):
   - Extract structured attachments (`content`, `attachments`, `file`) from `data.message` (including when top-level `message` is `""`) and `message_details.message` (including stringified objects) before bare top-level `attachments` name arrays so Mention handlers (which omit `attachments`) and `message_details`-only payloads retain both the caption and the downloadable file descriptor without duplicating bare filenames.
   - Decode stringified `payload.data` objects, unwrap `params.message_details` / `params.data` / `params.comment` / `params.time`, and keep `message.content.comment` from being shadowed by a comment-less `payload.content`.
