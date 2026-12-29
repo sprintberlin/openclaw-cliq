@@ -356,6 +356,33 @@ node -e '
   console.log("OK: default security audit output includes the Cliq plaintext-secret finding");
 ' "$AUDIT_JSON"
 
+# Issue #426: verify an allowlisted Cliq account does not trigger a false
+# positive channels.cliq.dm.locked finding via the inspected account shape.
+ALLOWLIST_CFG="$SMOKE_HOME/allowlist-audit.json"
+ALLOWLIST_AUDIT_JSON="$SMOKE_HOME/allowlist-security-audit.json"
+ALLOWLIST_AUDIT_ERR="$SMOKE_HOME/allowlist-security-audit.err"
+node -e '
+  const fs = require("fs");
+  const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  c.channels.cliq.dmPolicy = "allowlist";
+  c.channels.cliq.allowFrom = ["smoke-user-1"];
+  fs.writeFileSync(process.argv[2], JSON.stringify(c, null, 2));
+' "$OPENCLAW_CONFIG_PATH" "$ALLOWLIST_CFG"
+run_allowlist_audit() {
+  OPENCLAW_CONFIG_PATH="$ALLOWLIST_CFG" run_oc security audit --json
+}
+capture_cli_json "security audit --json (allowlist)" "$ALLOWLIST_AUDIT_JSON" "$ALLOWLIST_AUDIT_ERR" \
+  run_allowlist_audit
+node -e '
+  const report = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  const findings = Array.isArray(report.findings) ? report.findings : [];
+  if (findings.some((finding) => finding && finding.checkId === "channels.cliq.dm.locked")) {
+    console.error("FAIL: allowlisted security audit unexpectedly emitted channels.cliq.dm.locked");
+    process.exit(1);
+  }
+  console.log("OK: allowlisted security audit does not emit channels.cliq.dm.locked");
+' "$ALLOWLIST_AUDIT_JSON"
+
 PORT="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
 echo "==> [6/12] Starting foreground gateway on 127.0.0.1:$PORT"
 GW_LOG="$SMOKE_HOME/gateway.log"
