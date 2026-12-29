@@ -11,6 +11,11 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+### Fixed
+
+- `openclaw cliq provision` now resolves secrets that are already configured as SecretRefs (or `$ENV` shorthands) the same way the gateway and `openclaw cliq doctor` do, so the read-only plan works on an existing installation without exporting `CLIQ_*` variables ([#429](https://github.com/sprintberlin/openclaw-cliq/issues/429)). A configured SecretRef outranks the generic `CLIQ_*` environment variables, and with `--yes` it keeps its stored form — including a custom env id such as `PPS_CLIQ_CLIENT_SECRET` — instead of being rewritten to the canonical `CLIQ_*` names; a newly supplied `CLIQ_*` value is still converted to the canonical env-backed SecretRef. Only env-backed and plaintext refs resolve; a ref that does not resolve (missing env var, file/exec source) falls back to the `CLIQ_*` environment value and is rewritten to the canonical SecretRef on `--yes`.
+
+
 ### Added
 
 - Document the single-bot topic-channel setup in the bundled Cliq skill: channel membership, `channel_participation`, `participation_handler`, channel-specific `requireMention: false` (merged, existing `groupPolicy` kept), and `ownSenderIds` / `selfSenderIds` loop protection. Link the procedure from the bot setup steps in the README. No runtime behavior, config field, or OAuth scope changed.

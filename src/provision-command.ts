@@ -4,6 +4,7 @@ import {
   applyCliqCredentials,
   applyCliqDataCenter,
   applyCliqPublicWebhookUrl,
+  KEEP_CONFIGURED_SECRET,
   prepareCliqSecretsForPersistence,
 } from "./setup-wizard.js";
 import { findCliqDataCenterById, getDefaultCliqDataCenter } from "./region.js";
@@ -12,6 +13,7 @@ import { provisionCliqBotAndHandlers, type CliqProvisioningRunResult } from "./s
 import { resolveCliqConfig, isCliqOAuthRateLimitError, type CliqClient } from "./client.js";
 import { SETUP_PROVISION_SCOPE_STRING } from "./capabilities.js";
 import { resolveCliqClient } from "./runtime-api.js";
+import { resolveCliqSecretString } from "./secret-resolve.js";
 
 export interface CliqProvisionCommandOptions {
   cfg: OpenClawConfig;
@@ -64,6 +66,54 @@ function value(input: string | undefined, env: string, existing: unknown): strin
   return input?.trim() || process.env[env]?.trim() || (typeof existing === "string" && existing.trim() ? existing.trim() : undefined);
 }
 
+/**
+ * Resolve a secret input to the literal the runtime client needs, without
+ * turning a configured SecretRef into a plaintext config value (issue #429).
+ *
+ * Precedence: explicit flag > the config's own SecretRef (or `$ENV`
+ * shorthand), resolved the same way the gateway and the doctor resolve it >
+ * `CLIQ_*` env > plaintext config. Previously a SecretRef counted as "not
+ * configured", so the dry run on an existing install failed with `Missing
+ * required inputs`, and supplying `CLIQ_*` env values to get past it made
+ * `--yes` rewrite the operator's ref to the canonical `CLIQ_*` name.
+ *
+ * `fromConfig` is true when the value came from the config itself, meaning
+ * nothing new was supplied and the stored representation must be preserved.
+ * A structured ref therefore outranks the generic `CLIQ_*` env: an operator
+ * who deliberately pointed the config at e.g. `PPS_CLIQ_CLIENT_SECRET` must
+ * not silently have it replaced because a stale `CLIQ_CLIENT_SECRET` is set.
+ */
+function secretValue(
+  cfg: OpenClawConfig,
+  field: "clientSecret" | "webhookSecret" | "refreshToken",
+  input: string | undefined,
+  env: string,
+  existing: unknown,
+): { literal: string | undefined; fromConfig: boolean } {
+  const flag = input?.trim();
+  if (flag) return { literal: flag, fromConfig: false };
+  // Only a structured ref (or `$ENV` shorthand) is an operator-authored
+  // binding; a plaintext literal is not, and the generic env still wins.
+  const isStructuredRef = Boolean(existing) && typeof existing !== "string";
+  const isEnvShorthand = typeof existing === "string" && /^\$\{?[A-Za-z_]/.test(existing.trim());
+  if (isStructuredRef || isEnvShorthand) {
+    const resolved = resolveCliqSecretString({
+      cfg,
+      value: existing,
+      path: `channels.cliq.${field}`,
+    });
+    if (resolved) return { literal: resolved, fromConfig: true };
+    // A ref that does not resolve (missing env var, file/exec source) cannot
+    // be preserved with a value, so the generic env below may repair it.
+  }
+  const supplied = process.env[env]?.trim();
+  if (supplied) return { literal: supplied, fromConfig: false };
+  if (typeof existing === "string" && existing.trim()) {
+    return { literal: existing.trim(), fromConfig: true };
+  }
+  return { literal: undefined, fromConfig: false };
+}
+
 function planLine(result: CliqProvisioningRunResult): string[] {
   return [
     `Handler plan: ${result.plan.status}.`,
@@ -94,16 +144,19 @@ export async function runCliqProvisionCommand(
 ): Promise<number> {
   const section = readSection(options.cfg);
   const clientId = value(options.clientId, ENV.clientId, section.clientId);
-  const clientSecret = value(options.clientSecret, ENV.clientSecret, section.clientSecret);
+  const clientSecretInput = secretValue(options.cfg, "clientSecret", options.clientSecret, ENV.clientSecret, section.clientSecret);
+  const clientSecret = clientSecretInput.literal;
   const botId = options.botId?.trim() || (typeof section.botId === "string" ? section.botId.trim() : undefined);
-  const webhookSecret = value(options.webhookSecret, ENV.webhookSecret, section.webhookSecret);
-  const refreshToken = value(options.refreshToken, ENV.refreshToken, section.refreshToken);
+  const webhookSecretInput = secretValue(options.cfg, "webhookSecret", options.webhookSecret, ENV.webhookSecret, section.webhookSecret);
+  const webhookSecret = webhookSecretInput.literal;
+  const refreshTokenInput = secretValue(options.cfg, "refreshToken", options.refreshToken, ENV.refreshToken, section.refreshToken);
+  const refreshToken = refreshTokenInput.literal;
   const publicWebhookUrl = options.publicWebhookUrl?.trim() || (typeof section.publicWebhookUrl === "string" ? section.publicWebhookUrl.trim() : undefined);
   const missing = [
     !clientId ? "clientId (--client-id or $CLIQ_CLIENT_ID)" : undefined,
-    !clientSecret ? "clientSecret ($CLIQ_CLIENT_SECRET or stdin)" : undefined,
+    !clientSecret ? "clientSecret ($CLIQ_CLIENT_SECRET, stdin, or channels.cliq.clientSecret)" : undefined,
     !botId ? "botId (--bot-id)" : undefined,
-    !webhookSecret ? "webhookSecret ($CLIQ_WEBHOOK_SECRET or stdin)" : undefined,
+    !webhookSecret ? "webhookSecret ($CLIQ_WEBHOOK_SECRET, stdin, or channels.cliq.webhookSecret)" : undefined,
     options.provisionHandlers && !publicWebhookUrl ? "publicWebhookUrl (--public-webhook-url)" : undefined,
   ].filter((item): item is string => Boolean(item));
   if (missing.length) {
@@ -124,13 +177,16 @@ export async function runCliqProvisionCommand(
 
   const dc = options.dataCenter ? findCliqDataCenterById(options.dataCenter)! : getDefaultCliqDataCenter();
   let generated = applyCliqDataCenter(options.cfg, dc.id);
+  // A secret taken from the config (plaintext or a resolved SecretRef) is
+  // handed to the runtime client above but must not be written back as a
+  // literal: keep the stored representation so an operator's env id survives.
   generated = applyCliqCredentials(generated, {
     clientId,
-    clientSecret,
+    clientSecret: clientSecretInput.fromConfig ? KEEP_CONFIGURED_SECRET : clientSecret,
     botId,
     botName: options.botName?.trim() || (typeof section.botName === "string" ? section.botName : undefined),
-    webhookSecret,
-    refreshToken,
+    webhookSecret: webhookSecretInput.fromConfig ? KEEP_CONFIGURED_SECRET : webhookSecret,
+    refreshToken: refreshTokenInput.fromConfig ? KEEP_CONFIGURED_SECRET : refreshToken,
   });
   generated = applyCliqPublicWebhookUrl(generated, publicWebhookUrl);
   const account = resolveCliqConfig(generated, options.accountId ?? null);
@@ -196,9 +252,9 @@ export async function runCliqProvisionCommand(
   }
   deps.writeLine("Cliq config written atomically.");
   const envNames: string[] = [];
-  if (clientSecret) envNames.push(ENV.clientSecret);
-  if (webhookSecret) envNames.push(ENV.webhookSecret);
-  if (refreshToken) envNames.push(ENV.refreshToken);
+  if (clientSecret && !clientSecretInput.fromConfig) envNames.push(ENV.clientSecret);
+  if (webhookSecret && !webhookSecretInput.fromConfig) envNames.push(ENV.webhookSecret);
+  if (refreshToken && !refreshTokenInput.fromConfig) envNames.push(ENV.refreshToken);
   if (envNames.length) {
     deps.writeLine(
       `Secrets were stored as env-backed SecretRefs, not literals. Provide these to the gateway service: ${envNames.join(", ")}.`,

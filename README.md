@@ -1264,7 +1264,7 @@ Rerunning setup keeps existing credentials and custom handlers unless a change i
 
 The wizard needs a TTY. For SSH and agent-driven installs three commands cover the same ground without prompts.
 
-`openclaw cliq provision` assembles the config and, with `--handlers`, inspects and provisions the Message and Mention handlers. Secrets come from the environment (`CLIQ_CLIENT_ID`, `CLIQ_CLIENT_SECRET`, `CLIQ_WEBHOOK_SECRET`, `CLIQ_REFRESH_TOKEN`), never from argv where `ps` and shell history would capture them. Without `--yes` the command stays read-only: it prints the redacted plan and exits non-zero, so automation cannot mistake a dry run for an apply. Missing inputs are reported in one aggregated error rather than one at a time.
+`openclaw cliq provision` assembles the config and, with `--handlers`, inspects and provisions the Message and Mention handlers. Secrets are never accepted as argv flags where `ps` and shell history would capture them. Resolution order per secret field: a SecretRef or `$ENV` shorthand already present in `channels.cliq` (resolved like the gateway does; its stored representation is kept on `--yes`, including a custom env id), then the `CLIQ_CLIENT_SECRET` / `CLIQ_WEBHOOK_SECRET` / `CLIQ_REFRESH_TOKEN` environment variables, then a plaintext value in config. A freshly supplied `CLIQ_*` value is persisted as the canonical env-backed SecretRef. The client id is read from `--client-id`, `$CLIQ_CLIENT_ID`, or config. Without `--yes` the command stays read-only: it prints the redacted plan and exits non-zero, so automation cannot mistake a dry run for an apply. Missing inputs are reported in one aggregated error rather than one at a time.
 
 ```bash
 export CLIQ_CLIENT_ID=... CLIQ_CLIENT_SECRET=... CLIQ_WEBHOOK_SECRET=...
