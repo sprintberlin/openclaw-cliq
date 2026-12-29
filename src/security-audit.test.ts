@@ -492,3 +492,158 @@ describe("channels.cliq.session_scope.shared (issue #104)", () => {
     ).toBe(false);
   });
 });
+
+describe("security.dm policy resolver account shapes (issue #426)", () => {
+  const resolveDmPolicy = (params: {
+    cfg: OpenClawConfig;
+    accountId: string | null;
+    account: unknown;
+  }) =>
+    cliqPlugin.security!.resolveDmPolicy!(
+      params as Parameters<NonNullable<typeof cliqPlugin.security>["resolveDmPolicy"] & Function>[0],
+    );
+
+  it("reads dmPolicy and allowFrom from an inspectAccount result", async () => {
+    const cfg = cfgWith({
+      clientId: "id",
+      clientSecret: { source: "env", provider: "default", id: "CLIQ_CLIENT_SECRET" },
+      botId: "bot",
+      webhookSecret: { source: "env", provider: "default", id: "CLIQ_WEBHOOK_SECRET" },
+      dmPolicy: "allowlist",
+      allowFrom: ["20098819618"],
+    });
+    const inspected = cliqPlugin.config.inspectAccount!(cfg, null);
+    const result = await resolveDmPolicy({ cfg, accountId: null, account: inspected });
+    expect(result).toMatchObject({
+      policy: "allowlist",
+      allowFrom: ["20098819618"],
+    });
+  });
+
+  it("defaults policy to allowlist while preserving inspected allowFrom when dmPolicy is unset", async () => {
+    const cfg = cfgWith({
+      clientId: "id",
+      clientSecret: "secret",
+      botId: "bot",
+      allowFrom: ["20098819618", "20098819619"],
+    });
+    const inspected = cliqPlugin.config.inspectAccount!(cfg, null);
+    const result = await resolveDmPolicy({ cfg, accountId: null, account: inspected });
+    expect(result).toMatchObject({
+      policy: "allowlist",
+      allowFrom: ["20098819618", "20098819619"],
+    });
+  });
+
+  it("preserves non-allowlist dmPolicy values from an inspectAccount result", async () => {
+    for (const dmPolicy of ["open", "pairing", "disabled"] as const) {
+      const cfg = cfgWith({
+        clientId: "id",
+        clientSecret: "secret",
+        botId: "bot",
+        dmPolicy,
+        allowFrom: dmPolicy === "open" ? ["*"] : ["20098819618"],
+      });
+      const inspected = cliqPlugin.config.inspectAccount!(cfg, null);
+      const result = await resolveDmPolicy({ cfg, accountId: null, account: inspected });
+      expect(result).toMatchObject({
+        policy: dmPolicy,
+        allowFrom: dmPolicy === "open" ? ["*"] : ["20098819618"],
+      });
+    }
+  });
+
+  it("keeps resolveDmPolicy unchanged for a resolveAccount result", async () => {
+    const cfg = cfgWith({
+      clientId: "id",
+      clientSecret: "secret",
+      botId: "bot",
+      dmPolicy: "allowlist",
+      allowFrom: ["20098819618"],
+    });
+    const resolved = cliqPlugin.config.resolveAccount(cfg, null);
+    const result = await resolveDmPolicy({ cfg, accountId: null, account: resolved });
+    expect(result).toMatchObject({
+      policy: "allowlist",
+      allowFrom: ["20098819618"],
+    });
+  });
+
+  it("prefers top-level resolved fields over nested config fields", async () => {
+    const cfg = cfgWith({
+      clientId: "id",
+      clientSecret: "secret",
+      botId: "bot",
+      dmPolicy: "open",
+      allowFrom: ["*"],
+    });
+    const resolved = cliqPlugin.config.resolveAccount(cfg, null);
+    const hybrid = {
+      ...resolved,
+      dmPolicy: "allowlist",
+      allowFrom: [],
+      config: { dmPolicy: "open", allowFrom: ["20098819618"] },
+    };
+    const result = await resolveDmPolicy({ cfg, accountId: null, account: hybrid });
+    expect(result).toMatchObject({
+      policy: "allowlist",
+      allowFrom: [],
+    });
+  });
+
+  it("resolves inspected allowFrom for a named account under channels.cliq.accounts", async () => {
+    const cfg = {
+      channels: {
+        cliq: {
+          accounts: {
+            franzi: {
+              clientId: "id-f",
+              clientSecret: "secret-f",
+              botId: "bot-f",
+              dmPolicy: "allowlist",
+              allowFrom: ["user-franzi"],
+            },
+          },
+        },
+      },
+    } as unknown as OpenClawConfig;
+    const inspected = cliqPlugin.config.inspectAccount!(cfg, "franzi");
+    const result = await resolveDmPolicy({ cfg, accountId: "franzi", account: inspected });
+    expect(result).toMatchObject({
+      policy: "allowlist",
+      allowFrom: ["user-franzi"],
+    });
+  });
+
+  it("does not emit channels.cliq.dm.locked semantics for an allowlisted inspected account", async () => {
+    const cfg = cfgWith({
+      clientId: "id",
+      clientSecret: "secret",
+      botId: "bot",
+      webhookSecret: "wh",
+      dmPolicy: "allowlist",
+      allowFrom: ["20098819618"],
+    });
+    const inspected = cliqPlugin.config.inspectAccount!(cfg, null);
+    const dmPolicy = await resolveDmPolicy({ cfg, accountId: null, account: inspected });
+    expect(dmPolicy?.policy).toBe("allowlist");
+    expect(dmPolicy?.allowFrom).toEqual(["20098819618"]);
+
+    const emptyCfg = cfgWith({
+      clientId: "id",
+      clientSecret: "secret",
+      botId: "bot",
+      webhookSecret: "wh",
+      dmPolicy: "allowlist",
+      allowFrom: [],
+    });
+    const emptyInspected = cliqPlugin.config.inspectAccount!(emptyCfg, null);
+    const emptyDmPolicy = await resolveDmPolicy({
+      cfg: emptyCfg,
+      accountId: null,
+      account: emptyInspected,
+    });
+    expect(emptyDmPolicy?.policy).toBe("allowlist");
+    expect(emptyDmPolicy?.allowFrom).toEqual([]);
+  });
+});

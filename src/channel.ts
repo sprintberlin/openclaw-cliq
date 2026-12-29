@@ -303,6 +303,34 @@ function resolveAccountSafe(
   }
 }
 
+/**
+ * Read DM policy / allowFrom from either a resolved runtime account (top-level
+ * fields) or the redacted `inspectAccount` result (nested under `config`).
+ * `openclaw security audit` passes the inspected account into
+ * `security.resolveDmPolicy`; reading only top-level fields falls back to
+ * `defaultPolicy: "allowlist"` with `allowFrom: []` and triggers a false
+ * positive `channels.cliq.dm.locked` finding (issue #426).
+ */
+function readDmPolicyFromAccount(account: unknown): string | null | undefined {
+  if (!account || typeof account !== "object") return undefined;
+  const shape = account as {
+    dmPolicy?: string | null;
+    config?: { dmPolicy?: string | null };
+  };
+  return shape.dmPolicy ?? shape.config?.dmPolicy;
+}
+
+function readDmAllowFromFromAccount(
+  account: unknown,
+): Array<string | number> | null | undefined {
+  if (!account || typeof account !== "object") return undefined;
+  const shape = account as {
+    allowFrom?: Array<string | number> | null;
+    config?: { allowFrom?: Array<string | number> | null };
+  };
+  return shape.allowFrom ?? shape.config?.allowFrom;
+}
+
 export const cliqPlugin = createChatChannelPlugin<ResolvedCliqAccount, CliqStatusProbe>({
   base: {
     id: CHANNEL_ID,
@@ -382,8 +410,8 @@ export const cliqPlugin = createChatChannelPlugin<ResolvedCliqAccount, CliqStatu
   security: {
     dm: {
       channelKey: "cliq",
-      resolvePolicy: (account) => account.dmPolicy,
-      resolveAllowFrom: (account) => account.allowFrom,
+      resolvePolicy: (account) => readDmPolicyFromAccount(account),
+      resolveAllowFrom: (account) => readDmAllowFromFromAccount(account),
       defaultPolicy: "allowlist",
     },
     collectAuditFindings: (ctx) =>
