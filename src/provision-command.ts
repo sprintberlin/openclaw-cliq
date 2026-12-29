@@ -70,15 +70,18 @@ function value(input: string | undefined, env: string, existing: unknown): strin
  * Resolve a secret input to the literal the runtime client needs, without
  * turning a configured SecretRef into a plaintext config value (issue #429).
  *
- * Precedence: explicit flag > `CLIQ_*` env > plaintext config > the config's
- * own SecretRef (or `$ENV` shorthand), resolved the same way the gateway and
- * the doctor resolve it. Previously a SecretRef counted as "not configured",
- * so the dry run on an existing install failed with `Missing required inputs`,
- * and supplying `CLIQ_*` env values to get past it made `--yes` rewrite the
- * operator's ref to the canonical `CLIQ_*` name.
+ * Precedence: explicit flag > the config's own SecretRef (or `$ENV`
+ * shorthand), resolved the same way the gateway and the doctor resolve it >
+ * `CLIQ_*` env > plaintext config. Previously a SecretRef counted as "not
+ * configured", so the dry run on an existing install failed with `Missing
+ * required inputs`, and supplying `CLIQ_*` env values to get past it made
+ * `--yes` rewrite the operator's ref to the canonical `CLIQ_*` name.
  *
  * `fromConfig` is true when the value came from the config itself, meaning
  * nothing new was supplied and the stored representation must be preserved.
+ * A structured ref therefore outranks the generic `CLIQ_*` env: an operator
+ * who deliberately pointed the config at e.g. `PPS_CLIQ_CLIENT_SECRET` must
+ * not silently have it replaced because a stale `CLIQ_CLIENT_SECRET` is set.
  */
 function secretValue(
   cfg: OpenClawConfig,
@@ -87,15 +90,28 @@ function secretValue(
   env: string,
   existing: unknown,
 ): { literal: string | undefined; fromConfig: boolean } {
-  const supplied = input?.trim() || process.env[env]?.trim();
+  const flag = input?.trim();
+  if (flag) return { literal: flag, fromConfig: false };
+  // Only a structured ref (or `$ENV` shorthand) is an operator-authored
+  // binding; a plaintext literal is not, and the generic env still wins.
+  const isStructuredRef = Boolean(existing) && typeof existing !== "string";
+  const isEnvShorthand = typeof existing === "string" && /^\$\{?[A-Za-z_]/.test(existing.trim());
+  if (isStructuredRef || isEnvShorthand) {
+    const resolved = resolveCliqSecretString({
+      cfg,
+      value: existing,
+      path: `channels.cliq.${field}`,
+    });
+    if (resolved) return { literal: resolved, fromConfig: true };
+    // A ref that does not resolve (missing env var, file/exec source) cannot
+    // be preserved with a value, so the generic env below may repair it.
+  }
+  const supplied = process.env[env]?.trim();
   if (supplied) return { literal: supplied, fromConfig: false };
-  const resolved = resolveCliqSecretString({
-    cfg,
-    value: existing,
-    path: `channels.cliq.${field}`,
-  });
-  if (!resolved) return { literal: undefined, fromConfig: false };
-  return { literal: resolved, fromConfig: true };
+  if (typeof existing === "string" && existing.trim()) {
+    return { literal: existing.trim(), fromConfig: true };
+  }
+  return { literal: undefined, fromConfig: false };
 }
 
 function planLine(result: CliqProvisioningRunResult): string[] {
