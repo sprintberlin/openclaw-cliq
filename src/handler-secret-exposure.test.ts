@@ -1,6 +1,11 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import {
+  runCliqPrintHandlersCommand,
+  CLIQ_HANDLER_SECRET_PLACEHOLDER,
+} from "./print-handlers-command.js";
+import { runCliqOAuthExchangeCommand } from "./oauth-exchange-command.js";
 
 const SRC_DIR = new URL(".", import.meta.url).pathname;
 
@@ -69,10 +74,7 @@ describe("handler script / provisioning response logging (issue #113)", () => {
 });
 
 describe("CLI provisioning commands never surface a credential (issues #247, #248)", () => {
-  it("print-handlers refuses to fall back to the configured secret", async () => {
-    const { runCliqPrintHandlersCommand, CLIQ_HANDLER_SECRET_PLACEHOLDER } = await import(
-      "./print-handlers-command.js"
-    );
+  it("print-handlers refuses to fall back to the configured secret", () => {
     const configured = "configured-webhook-secret-value";
     const lines: string[] = [];
     const errors: string[] = [];
@@ -92,7 +94,6 @@ describe("CLI provisioning commands never surface a credential (issues #247, #24
   });
 
   it("oauth-exchange keeps the code and the refresh token out of every output path", async () => {
-    const { runCliqOAuthExchangeCommand } = await import("./oauth-exchange-command.js");
     const token = "1000.refresh-token-value-that-must-never-print";
     const authCode = "1000.authorization-code-value";
     const clientSecret = "client-secret-value";
