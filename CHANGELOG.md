@@ -11,6 +11,8 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
 ### Fixed
 
 - Rotate the active progress draft below a message steered or queued as a follow-up into a running turn in `streaming.mode: "progress"` ([#432](https://github.com/sprintberlin/openclaw-cliq/issues/432)). When Core admits an overlapping inbound turn as `deferredToActiveRun: "steer" | "followup"`, `beginCliqActiveConversationTurn` signals only active peer turns on the same `(accountId, sessionKey, target)` lane (leaving other conversations unaffected and never leaking past turn exit). On the next progress update, any pending throttled edit on the old draft is aborted, a new draft message is sent first below the user's message while respecting `streaming.minEditIntervalMs` (`flush` bypasses the wait) and 429 backoff, and only then is the previous draft (or untouched thinking placeholder) retired via delete with `" "` edit fallback (logging the redacted `progress draft unretired` warn if both fail) — matching Core/Telegram/Slack deferred retirement so a failed send or arriving final reply never deletes the active bubble prematurely. Final replies follow `streaming.finalDelivery` (`"edit"` or `"new"`) on the active draft. No new config field or OAuth scope.
@@ -1770,7 +1772,8 @@ publish workflow extracts the matching section as the release notes (see
   lookup, plugin doctor, interactive setup wizard, SecretRef-backed credentials,
   security audit collector, session binding, multi-account, lifecycle hooks.
 
-[Unreleased]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.6.1...v0.7.0
 [0.6.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.3.0...v0.4.0
