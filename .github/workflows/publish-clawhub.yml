@@ -213,12 +213,16 @@ jobs:
           }
 
           do_publish() {
+            # A configured trusted publisher makes the token fallback a manual
+            # publish, which ClawHub rejects unless a reason is supplied. The
+            # OIDC path ignores the flag.
             clawhub package publish sprintcx-openclaw-cliq-*.tgz \
               --family code-plugin \
               --version "$VERSION" \
               --source-repo "${{ github.repository }}" \
               --source-commit "${{ github.sha }}" \
               --source-ref "${{ github.ref_name }}" \
+              --manual-override-reason "Tag-triggered publish from ${{ github.repository }}@${{ github.ref_name }} via publish-clawhub.yml" \
               --changelog "$(cat /tmp/notes-clawhub.md)" \
               --json \
               $DRY
