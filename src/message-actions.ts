@@ -42,6 +42,7 @@ import {
 import { markdownToCliq } from "./markdown.js";
 import { notifyCliqToolSend } from "./activity.js";
 import { resolveCliqClient } from "./runtime-api.js";
+import { DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES } from "./media-limits.js";
 import { resolveChannelReadAuthorityCapture, type ChannelReadAssertion } from "./sdk-compat.js";
 import { isCliqChatId } from "./heartbeat.js";
 import {
@@ -648,6 +649,7 @@ async function handleSend(
     try {
       const loaded = await loadCliqMediaAttachment({
         mediaUrl: mediaEntries[0].mediaUrl,
+        maxBytes: DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES,
         mediaReadFile: mediaCtx?.mediaReadFile,
         mediaAccess: mediaCtx?.mediaAccess,
       });

@@ -7,7 +7,13 @@ export const MAX_CLIQ_INBOUND_MEDIA_MAX_MB = 100;
 export const DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES =
   DEFAULT_CLIQ_INBOUND_MEDIA_MAX_MB * BYTES_PER_MB;
 
+export const DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_MB = 20;
+export const DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES =
+  DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_MB * BYTES_PER_MB;
+
 export const CLIQ_ERROR_BODY_MAX_BYTES = 8 * 1024;
+
+export type CliqMediaLimitDirection = "inbound" | "outbound";
 
 export class CliqAttachmentTooLargeError extends Error {
   readonly actualBytes: number;
@@ -15,14 +21,21 @@ export class CliqAttachmentTooLargeError extends Error {
   /** True when `actualBytes` is only a lower bound because the stream was canceled on overflow. */
   readonly partial: boolean;
 
-  constructor(actualBytes: number, maxBytes: number, opts?: { partial?: boolean }) {
+  constructor(
+    actualBytes: number,
+    maxBytes: number,
+    opts?: { partial?: boolean; direction?: CliqMediaLimitDirection },
+  ) {
     const partial = opts?.partial === true;
+    const direction = opts?.direction ?? "inbound";
     const sizeLabel = partial
       ? `at least ${formatCliqMediaMb(actualBytes)}`
       : formatCliqMediaMb(actualBytes);
-    super(
-      `cliq: attachment is ${sizeLabel}, which exceeds the ${formatCliqMediaMb(maxBytes)} inbound limit (channels.cliq.media.maxInboundMb)`,
-    );
+    const message =
+      direction === "outbound"
+        ? `cliq: media is ${sizeLabel}, which exceeds the ${formatCliqMediaMb(maxBytes)} outbound limit`
+        : `cliq: attachment is ${sizeLabel}, which exceeds the ${formatCliqMediaMb(maxBytes)} inbound limit (channels.cliq.media.maxInboundMb)`;
+    super(message);
     this.name = "CliqAttachmentTooLargeError";
     this.actualBytes = actualBytes;
     this.maxBytes = maxBytes;
@@ -87,23 +100,27 @@ function concatUint8Arrays(chunks: readonly Uint8Array[], totalBytes: number): U
 export async function readResponseBytesWithLimit(
   res: Response,
   maxBytes: number,
+  opts?: { direction?: CliqMediaLimitDirection },
 ): Promise<Uint8Array> {
+  const direction = opts?.direction ?? "inbound";
+  const label = direction === "outbound" ? "media fetch" : "attachment download";
+  const bodyLabel = direction === "outbound" ? "media response" : "attachment response";
   const limit = assertCliqMaxBytes(maxBytes, res.body);
   let declaredLength: number | null;
   try {
     declaredLength = parseMediaContentLength(res.headers.get("content-length"));
   } catch {
     void res.body?.cancel().catch(() => undefined);
-    throw new Error("cliq: attachment download received invalid content-length header");
+    throw new Error(`cliq: ${label} received invalid content-length header`);
   }
   if (declaredLength !== null && declaredLength > limit) {
     void res.body?.cancel().catch(() => undefined);
-    throw new CliqAttachmentTooLargeError(declaredLength, limit);
+    throw new CliqAttachmentTooLargeError(declaredLength, limit, { direction });
   }
   const body = res.body;
   if (body === null) return new Uint8Array(0);
   if (typeof body.getReader !== "function") {
-    throw new Error("cliq: attachment response body is not streamable");
+    throw new Error(`cliq: ${bodyLabel} body is not streamable`);
   }
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
@@ -116,7 +133,7 @@ export async function readResponseBytesWithLimit(
       totalBytes += value.byteLength;
       if (totalBytes > limit) {
         void reader.cancel().catch(() => undefined);
-        throw new CliqAttachmentTooLargeError(totalBytes, limit, { partial: true });
+        throw new CliqAttachmentTooLargeError(totalBytes, limit, { partial: true, direction });
       }
       chunks.push(value);
     }

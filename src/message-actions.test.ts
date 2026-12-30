@@ -11,6 +11,7 @@ import {
   type CliqClientLike,
 } from "./message-actions.js";
 import type { ResolvedCliqAccount } from "./client.js";
+import { DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES } from "./media-limits.js";
 
 function makeAccount(
   overrides: Partial<ResolvedCliqAccount> = {},
@@ -1043,6 +1044,47 @@ describe("cliqMessageActions.handleAction", () => {
       expect(client.medias).toHaveLength(0);
       expect(client.sends).toHaveLength(0);
     } finally {
+      setCliqClientRegistry(null);
+    }
+  });
+
+  it("send rejects an oversized remote media response and sends nothing (#441)", async () => {
+    let canceled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        canceled = true;
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "application/pdf",
+        "content-length": String(DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES + 1),
+      },
+    })));
+    const client = makeFakeClient({});
+    const account = makeAccount({});
+    const { setCliqClientRegistry, CliqClientRegistry } = await import("./runtime-api.js");
+    const reg = new CliqClientRegistry();
+    (reg as unknown as { getOrCreate: () => CliqClientLike }).getOrCreate = () => client;
+    setCliqClientRegistry(reg);
+    try {
+      const result = await cliqMessageActions.handleAction!({
+        channel: "cliq",
+        action: "send",
+        cfg: makeCfg(account),
+        accountId: null,
+        params: { to: "cliq:user:u-1", media: "https://example.com/media/huge.pdf" },
+      } as Parameters<NonNullable<typeof cliqMessageActions.handleAction>>[0]);
+      expect(result.details).toMatchObject({ status: "failed" });
+      const text = (result.content[0] as { text?: string })?.text ?? "";
+      expect(text).toContain("outbound limit");
+      expect(text).not.toContain("maxInboundMb");
+      expect(canceled).toBe(true);
+      expect(client.medias).toHaveLength(0);
+      expect(client.sends).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
       setCliqClientRegistry(null);
     }
   });

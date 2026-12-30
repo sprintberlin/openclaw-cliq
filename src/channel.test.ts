@@ -10,6 +10,7 @@ import { setCliqClientRegistry } from "./runtime-api.js";
 import type { CliqClient } from "./client.js";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/channel-core";
 import { createCliqTestConfig as cfgWith } from "./test-api.js";
+import { DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES } from "./media-limits.js";
 
 describe("cliq plugin", () => {
   it("resolves account from config", () => {
@@ -700,6 +701,48 @@ describe("cliq plugin", () => {
         accountId: undefined,
       } as any),
     ).rejects.toThrow(/mediaUrl/);
+  });
+
+  it("rejects an oversized remote media response before uploading (#441)", async () => {
+    setCliqClientRegistry(null);
+    const cfg = cfgWith({ clientId: "id", clientSecret: "secret", botId: "bot" });
+    let canceled = false;
+    let uploaded = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        canceled = true;
+      },
+    });
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (url: URL | string) => {
+      const urlStr = typeof url === "string" ? url : url.toString();
+      if (urlStr.includes("/media/huge.png")) {
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "content-type": "image/png",
+            "content-length": String(DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES + 1),
+          },
+        });
+      }
+      uploaded = true;
+      return new Response("", { status: 500 });
+    }) as typeof fetch;
+    try {
+      await expect(
+        cliqPlugin.outbound!.sendMedia!({
+          cfg,
+          to: "cliq:user:user-1",
+          text: "too big",
+          mediaUrl: "https://example.com/media/huge.png",
+          accountId: undefined,
+        } as any),
+      ).rejects.toThrow(/outbound limit/);
+    } finally {
+      globalThis.fetch = original;
+    }
+    expect(canceled).toBe(true);
+    expect(uploaded).toBe(false);
   });
 });
 

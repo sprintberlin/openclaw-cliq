@@ -12,6 +12,7 @@ import {
 import { CliqClient } from "./client.js";
 import { CliqSendError } from "./send-retry.js";
 import type { CliqLogger } from "./logger.js";
+import { DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES } from "./media-limits.js";
 
 /** A minimal fake client recording sendMessage/editMessage calls. */
 interface FakeClient {
@@ -1769,6 +1770,41 @@ describe("createLiveEditDeliver — media replies via payload.mediaUrl (issue #2
     );
     expect(fake.sends).toHaveLength(1);
     expect(fake.sends[0].text).toBe("Antwort trotzdem");
+  });
+
+  it("cancels an oversized remote media fetch and falls back to the text path (#441)", async () => {
+    let canceled = false;
+    const body = new ReadableStream<Uint8Array>({
+      cancel() {
+        canceled = true;
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": "application/pdf",
+        "content-length": String(DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES + 1),
+      },
+    })));
+    try {
+      const fake = makeFakeClient({ dmChatId: "chat-u1" });
+      const deliver = createLiveEditDeliver({
+        client: fake,
+        to: "u1",
+        isDm: true,
+        enabled: true,
+      });
+      await deliver(
+        { text: "Antwort trotzdem", mediaUrl: "https://example.com/media/huge.pdf" },
+        { final: true },
+      );
+      expect(canceled).toBe(true);
+      expect(fake.mediaSends).toHaveLength(0);
+      expect(fake.sends).toHaveLength(1);
+      expect(fake.sends[0].text).toBe("Antwort trotzdem");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("leaves text-only payloads on the text path (no media call)", async () => {

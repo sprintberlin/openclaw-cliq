@@ -19,6 +19,7 @@ import {
 } from "./mentions.js";
 import { markdownToCliq } from "./markdown.js";
 import { resolveCliqClient } from "./runtime-api.js";
+import { DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES } from "./media-limits.js";
 import { recordCliqDmMessageChatId } from "./dm-message-chat-store.js";
 import { cliqHeartbeatAdapter } from "./heartbeat.js";
 import { cliqStatusAdapter, type CliqStatusProbe } from "./status.js";
@@ -499,6 +500,7 @@ export const cliqPlugin = createChatChannelPlugin<ResolvedCliqAccount, CliqStatu
         }
         const attachment = await loadCliqMediaAttachment({
           mediaUrl: ctx.mediaUrl,
+          maxBytes: DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES,
           mediaReadFile: ctx.mediaReadFile,
           mediaAccess: ctx.mediaAccess,
         });
