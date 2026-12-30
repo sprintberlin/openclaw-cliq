@@ -91,7 +91,7 @@ These commands verify configuration, OAuth, and the webhook route — they do no
 
 ## Recommended Production Settings
 
-For smooth interactive progress across all model tiers, configure streaming progress in `openclaw.json`:
+For streaming progress across all model tiers, configure `openclaw.json`:
 
 ```jsonc
 {
@@ -99,7 +99,8 @@ For smooth interactive progress across all model tiers, configure streaming prog
     "cliq": {
       "streaming": {
         "mode": "progress",
-        "minEditIntervalMs": 1000
+        "minEditIntervalMs": 1000,
+        "progress": { "toolProgress": true }
       },
       "thinking": {
         "mode": "placeholder",
@@ -115,9 +116,11 @@ For smooth interactive progress across all model tiers, configure streaming prog
 
 *Note:* `session.dmScope: "per-channel-peer"` is required whenever more than one person can DM the bot, ensuring isolated conversation state per user.
 
+Recommended: `progress.toolProgress: true` shows tool activity in the draft (Core default: `false`).
+
 ## Automatic ack reactions (eyes and hourglass)
 
-The plugin reacts to inbound messages on its own: eyes (`ackReaction`, default `👀`) when a fresh turn starts, hourglass (`ackReactionActiveTurn`, default `⏳`) when the message arrives while another turn is already running on the same conversation. No `message(action=react)` call is needed, and a manual react is no substitute.
+The plugin reacts to inbound messages on its own: eyes (`ackReaction`, default `👀`) when a fresh turn starts, hourglass (`ackReactionActiveTurn`, default `⏳`) when the message arrives while another turn is already running on the same conversation. No manual `message(action=react)` is needed.
 
 If DMs get no reaction, the cause is almost always scope, not the plugin. OpenClaw's global `messages.ackReactionScope` defaults to `group-mentions`, which skips DMs. Fix:
 
@@ -127,7 +130,7 @@ openclaw config set channels.cliq.ackReactionScope '"direct"'   # Cliq-only over
 openclaw config validate
 ```
 
-No gateway restart needed. Also required: a user-context `refreshToken` with `ZohoCliq.messageactions.CREATE`, and `ackReaction` not set to `""` (empty disables both). Verify with two real messages: the second, sent while the first still runs, must get the hourglass. `openclaw cliq doctor` does not check this. Reactions are add-only: the plugin never removes or rotates them.
+No gateway restart needed. Also required: a user-context `refreshToken` with `ZohoCliq.messageactions.CREATE`, and `ackReaction` not set to `""` (empty disables both). Verify with two real messages: the second, sent while the first still runs, must get the hourglass. `openclaw cliq doctor` does not check this. Reactions are add-only.
 
 ## Single-bot topic channel
 
