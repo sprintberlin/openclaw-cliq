@@ -23,6 +23,7 @@ import {
   CLIQ_ERROR_BODY_MAX_BYTES,
   CliqAttachmentTooLargeError,
   DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES,
+  DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES,
   readResponseBytesWithLimit,
   readResponseTextPrefixWithLimit,
   resolveCliqInboundMediaMaxBytes,
@@ -1469,6 +1470,8 @@ export interface CliqMediaAttachment {
 
 export interface LoadCliqMediaAttachmentOptions {
   mediaUrl: string;
+  /** Maximum HTTP response body size in bytes (defaults to `DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES`). */
+  maxBytes?: number;
   mediaReadFile?: (filePath: string) => Promise<Buffer>;
   mediaAccess?: { readFile?: (filePath: string) => Promise<Buffer> } | null;
   fetchImpl?: typeof fetch;
@@ -1511,16 +1514,23 @@ function inferMimeFromExt(fileName: string): string | undefined {
 export async function loadCliqMediaAttachment(
   opts: LoadCliqMediaAttachmentOptions,
 ): Promise<CliqMediaAttachment> {
+  const maxBytes = assertCliqMaxBytes(
+    opts.maxBytes ?? DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES,
+  );
   const url = opts.mediaUrl;
   const isHttp = /^https?:\/\//i.test(url);
   if (isHttp) {
     const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     const res = await fetchImpl(url);
     if (!res.ok) {
-      const body = await res.text().catch(() => "");
+      const { text, truncated } = await readResponseTextPrefixWithLimit(
+        res,
+        CLIQ_ERROR_BODY_MAX_BYTES,
+      );
+      const body = truncated ? `${text}…(truncated)` : text;
       throw new Error(`cliq: media fetch failed (${res.status}): ${body}`);
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
+    const buf = await readResponseBytesWithLimit(res, maxBytes, { direction: "outbound" });
     const ct = res.headers.get("content-type") ?? undefined;
     const fileName = inferFileNameFromUrl(url);
     const mimeType = ct && ct !== "application/octet-stream" ? ct : (inferMimeFromExt(fileName) ?? ct);

@@ -60,6 +60,7 @@ import {
   loadCliqMediaAttachment,
   type CliqClient,
 } from "./client.js";
+import { DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES } from "./media-limits.js";
 import { formatCliqErrorCauseForLog, type CliqLogger } from "./logger.js";
 import { markdownToCliq } from "./markdown.js";
 import { isCliqChatId } from "./heartbeat.js";
@@ -1050,6 +1051,7 @@ export function createLiveEditDeliver(
       try {
         const attachment = await loadCliqMediaAttachment({
           mediaUrl,
+          maxBytes: DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES,
           mediaReadFile,
         });
         await client.sendMediaMessage({
