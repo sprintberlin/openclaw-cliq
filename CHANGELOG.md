@@ -11,6 +11,10 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+### Fixed
+
+- Enforce the configured inbound attachment byte limit (`channels.cliq.media.maxInboundMb`, default 20 MiB) while downloading in `CliqClient.downloadAttachment` / `downloadAttachmentUrl` instead of buffering the full response first ([#439](https://github.com/sprintberlin/openclaw-cliq/issues/439)). `prepareInboundMedia` now passes `{ maxBytes }` into the downloader, malformed or excessive `Content-Length` headers cancel the body before reading, chunked or under-reported responses stream and cancel as soon as cumulative bytes exceed the limit, and non-2xx error-body reads are capped at 8 KiB (UTF-8 boundary-safe, marked `…(truncated)` when cut). Oversized downloads still report `inbound-media-too-large` with the filename and limit and leave the rest of the turn unaffected. No new config field or OAuth scope.
+
 ## [0.7.0] - 2026-12-30
 
 ### Fixed

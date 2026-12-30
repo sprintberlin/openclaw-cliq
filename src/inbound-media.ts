@@ -1,7 +1,11 @@
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 import type { CliqChatMessageRef, CliqClient } from "./client.js";
 import type { CliqInboundAttachment } from "./attachment-normalization.js";
-import { DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES, formatCliqMediaMb } from "./media-limits.js";
+import {
+  CliqAttachmentTooLargeError,
+  DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES,
+  formatCliqMediaMb,
+} from "./media-limits.js";
 import { parseCliqEpochMs } from "./inbound-history-id.js";
 import { reportCliqHistoryReadError } from "./inbound-quote.js";
 
@@ -155,9 +159,9 @@ export async function prepareInboundMedia(
             contentType: attachment.mimeType ?? inferInboundMimeType(attachment.fileName),
           }
         : fileId
-          ? await params.client.downloadAttachment(fileId)
+          ? await params.client.downloadAttachment(fileId, { maxBytes })
           : params.client.downloadAttachmentUrl
-            ? await params.client.downloadAttachmentUrl(downloadUrl!)
+            ? await params.client.downloadAttachmentUrl(downloadUrl!, { maxBytes })
             : (() => {
                 throw new Error("cliq: attachment URL downloader is unavailable");
               })();
@@ -190,6 +194,18 @@ export async function prepareInboundMedia(
         messageId: params.messageId,
       });
     } catch (err) {
+      if (err instanceof CliqAttachmentTooLargeError) {
+        const size = err.partial
+          ? `at least ${formatCliqMediaMb(err.actualBytes)}`
+          : formatCliqMediaMb(err.actualBytes);
+        params.onError?.(
+          new Error(
+            `cliq: attachment "${attachment.fileName ?? "?"}" is ${size}, which exceeds the ${formatCliqMediaMb(err.maxBytes)} inbound limit (channels.cliq.media.maxInboundMb)`,
+          ),
+          { kind: "inbound-media-too-large", fileId: fileId ?? "" },
+        );
+        continue;
+      }
       params.onError?.(err, {
         kind: "inbound-media-download",
         fileId: fileId ?? "",

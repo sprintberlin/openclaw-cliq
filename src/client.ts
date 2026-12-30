@@ -18,7 +18,22 @@ import type { ChannelReadAssertion } from "./sdk-compat.js";
 import type { CliqTrustedOrganizationConfig } from "./trusted-org.js";
 import { cliqCardToV3MessageCard, type V3CardSectionInput, type V3CardSlideInput } from "./v3-card.js";
 import { resolveCliqSecretString } from "./secret-resolve.js";
-import { resolveCliqInboundMediaMaxBytes } from "./media-limits.js";
+import {
+  assertCliqMaxBytes,
+  CLIQ_ERROR_BODY_MAX_BYTES,
+  CliqAttachmentTooLargeError,
+  DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES,
+  readResponseBytesWithLimit,
+  readResponseTextPrefixWithLimit,
+  resolveCliqInboundMediaMaxBytes,
+} from "./media-limits.js";
+
+export { CliqAttachmentTooLargeError };
+
+export interface DownloadAttachmentOptions {
+  /** Maximum response body size in bytes (defaults to `DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES`). */
+  maxBytes?: number;
+}
 import { paginateList } from "./pagination.js";
 import {
   appendCliqDataCenterHint as appendDcHint,
@@ -3360,8 +3375,11 @@ export class CliqClient {
    * for that attachment rather than breaking the turn). Returns the raw
    * bytes + the response `Content-Type`.
    */
-  async downloadAttachment(fileId: string): Promise<{ bytes: Uint8Array; contentType?: string }> {
-    return this.downloadAttachmentUrl(`/api/v2/files/${encodeURIComponent(fileId)}`);
+  async downloadAttachment(
+    fileId: string,
+    opts?: DownloadAttachmentOptions,
+  ): Promise<{ bytes: Uint8Array; contentType?: string }> {
+    return this.downloadAttachmentUrl(`/api/v2/files/${encodeURIComponent(fileId)}`, opts);
   }
 
   /**
@@ -3377,7 +3395,11 @@ export class CliqClient {
    */
   async downloadAttachmentUrl(
     downloadUrl: string,
+    opts?: DownloadAttachmentOptions,
   ): Promise<{ bytes: Uint8Array; contentType?: string }> {
+    const maxBytes = assertCliqMaxBytes(
+      opts?.maxBytes ?? DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES,
+    );
     let apiBase: URL;
     let url: URL;
     try {
@@ -3409,13 +3431,17 @@ export class CliqClient {
       headers: { Authorization: `Zoho-oauthtoken ${token}` },
     });
     if (!res.ok) {
-      const body = await res.text().catch(() => "");
+      const { text, truncated } = await readResponseTextPrefixWithLimit(
+        res,
+        CLIQ_ERROR_BODY_MAX_BYTES,
+      );
+      const body = truncated ? `${text}…(truncated)` : text;
       this.logger.warn?.(
         `[cliq] download attachment non-2xx: status=${res.status} body=${truncateForLog(body)}`,
       );
       throw new Error(`cliq: download attachment failed (${res.status}): ${body}`);
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
+    const buf = await readResponseBytesWithLimit(res, maxBytes);
     const ct = res.headers.get("content-type") ?? undefined;
     this.logger.debug?.(
       `[cliq] download attachment ok: bytes=${buf.byteLength} ct=${ct ?? "-"}`,
