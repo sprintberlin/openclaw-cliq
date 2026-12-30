@@ -9191,6 +9191,219 @@ describe("progress-mode single-message guarantee & in-flight Deluge retry (issue
     expect(errors).toHaveLength(0);
   });
 
+  it.each(["steer", "followup"] as const)(
+    "rotates only the steered lane's progress draft on deferredToActiveRun=%s (#432)",
+    async (deferredMode) => {
+      const client1 = makeProgressClient();
+      const client2 = makeProgressClient();
+      const errors: { err: unknown; info: { kind: string } }[] = [];
+      let releaseFirst: (() => void) | undefined;
+      let releaseOther: (() => void) | undefined;
+      let firstReadyResolve: (() => void) | undefined;
+      let otherReadyResolve: (() => void) | undefined;
+      const firstReady = new Promise<void>((resolve) => {
+        firstReadyResolve = resolve;
+      });
+      const otherReady = new Promise<void>((resolve) => {
+        otherReadyResolve = resolve;
+      });
+      const runtime = makeProgressRuntime(async (turn, raw) => {
+        if (raw.messageId === "evt:rot-u1-1") {
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            explanation: "Step 1",
+            steps: [{ step: "Initial step", status: "in_progress" }],
+          });
+          firstReadyResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            explanation: "Step 2",
+            steps: [{ step: "After steer step", status: "in_progress" }],
+          });
+          await turn.delivery.deliver({ text: "Final u1" }, { kind: "final", final: true });
+          return;
+        }
+        if (raw.messageId === "evt:rot-u2-1") {
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            explanation: "Other step 1",
+            steps: [{ step: "Other initial step", status: "in_progress" }],
+          });
+          otherReadyResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseOther = resolve;
+          });
+          await turn.replyOptions?.onPlanUpdate?.({
+            phase: "update",
+            explanation: "Other step 2",
+            steps: [{ step: "Other later step", status: "in_progress" }],
+          });
+          await turn.delivery.deliver({ text: "Final u2" }, { kind: "final", final: true });
+          return;
+        }
+        return {
+          admission: { kind: "dispatch" },
+          dispatched: true,
+          dispatchResult: {
+            queuedFinal: false,
+            deferredToActiveRun: deferredMode,
+            counts: { tool: 0, block: 0, final: 0 },
+          },
+        };
+      });
+
+      const p1 = dispatchCliqInbound({
+        runtime,
+        cfg,
+        account: progressAccount(),
+        parsed: parseCliqWebhookPayload(dmPayload({ eventId: "rot-u1-1", message: "first task" }))!,
+        client: client1,
+        onError: (err, info) => errors.push({ err, info }),
+      });
+      const pOther = dispatchCliqInbound({
+        runtime,
+        cfg,
+        account: progressAccount(),
+        parsed: parseCliqWebhookPayload(
+          dmPayload({
+            eventId: "rot-u2-1",
+            message: "other lane task",
+            user: { id: "u2", name: "Bob" },
+            chat: { id: "CT_dm_chat-B2" },
+          }),
+        )!,
+        client: client2,
+        onError: (err, info) => errors.push({ err, info }),
+      });
+      await Promise.all([firstReady, otherReady]);
+      const editsBeforeSteerU1 = client1.ops.filter((op) => op.op === "edit").length;
+
+      const pSteer = dispatchCliqInbound({
+        runtime,
+        cfg,
+        account: progressAccount(),
+        parsed: parseCliqWebhookPayload(dmPayload({ eventId: "rot-u1-2", message: "add detail" }))!,
+        client: client1,
+        onError: (err, info) => errors.push({ err, info }),
+      });
+      await pSteer;
+
+      releaseFirst?.();
+      releaseOther?.();
+      await Promise.all([p1, pOther]);
+
+      expect(client1.ops.filter((op) => op.op === "send")).toHaveLength(2);
+      expect(client1.ops.filter((op) => op.op === "delete")).toEqual([
+        { op: "delete", messageId: "msg-1", chatId: "CT_dm_chat-B1" },
+      ]);
+      const editsAfterSteerU1 = client1.ops.filter((op) => op.op === "edit").slice(editsBeforeSteerU1);
+      expect(editsAfterSteerU1.some((op) => op.messageId === "msg-1")).toBe(false);
+      expect(editsAfterSteerU1.at(-1)).toMatchObject({ messageId: "msg-2", text: "Final u1" });
+
+      // Other DM lane (even sharing sessionKey) stays untouched on its single draft.
+      expect(client2.ops.filter((op) => op.op === "send")).toHaveLength(1);
+      expect(client2.ops.filter((op) => op.op === "delete")).toHaveLength(0);
+      expect(client2.ops.filter((op) => op.op === "edit").at(-1)).toMatchObject({
+        messageId: "msg-1",
+        text: "Final u2",
+      });
+      expect(errors).toHaveLength(0);
+    },
+  );
+
+  it("does not leak a steer rotation signal into a later sequential turn after turn 1 finishes (#432)", async () => {
+    const client = makeProgressClient();
+    let releaseFirst: (() => void) | undefined;
+    let firstStartedResolve: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstStartedResolve = resolve;
+    });
+    let releaseSteerFinish: (() => void) | undefined;
+    let steerEnteredResolve: (() => void) | undefined;
+    const steerEntered = new Promise<void>((resolve) => {
+      steerEnteredResolve = resolve;
+    });
+    const runtime = makeProgressRuntime(async (turn, raw) => {
+      if (raw.messageId === "evt:leak-1") {
+        firstStartedResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        await turn.delivery.deliver({ text: "Answer 1" }, { kind: "final", final: true });
+        return;
+      }
+      if (raw.messageId === "evt:leak-2") {
+        steerEnteredResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseSteerFinish = resolve;
+        });
+        return {
+          admission: { kind: "dispatch" },
+          dispatched: true,
+          dispatchResult: {
+            queuedFinal: false,
+            deferredToActiveRun: "steer",
+            counts: { tool: 0, block: 0, final: 0 },
+          },
+        };
+      }
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Seq step 1",
+        steps: [{ step: "First step", status: "in_progress" }],
+      });
+      await turn.replyOptions?.onPlanUpdate?.({
+        phase: "update",
+        explanation: "Seq step 2",
+        steps: [{ step: "Second step", status: "in_progress" }],
+      });
+      await turn.delivery.deliver({ text: "Answer 3" }, { kind: "final", final: true });
+    });
+
+    const p1 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "leak-1", message: "first task" }))!,
+      client,
+    });
+    await firstStarted;
+
+    const p2 = dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "leak-2", message: "late steer" }))!,
+      client,
+    });
+    await steerEntered;
+
+    // Turn 1 ends BEFORE Turn 2 resolves with deferredToActiveRun: "steer".
+    releaseFirst?.();
+    await p1;
+    releaseSteerFinish?.();
+    await p2;
+
+    const sendsBeforeTurn3 = client.ops.filter((op) => op.op === "send").length;
+    await dispatchCliqInbound({
+      runtime,
+      cfg,
+      account: progressAccount(),
+      parsed: parseCliqWebhookPayload(dmPayload({ eventId: "leak-3", message: "fresh turn" }))!,
+      client,
+    });
+
+    expect(client.ops.filter((op) => op.op === "send")).toHaveLength(sendsBeforeTurn3 + 1);
+    expect(client.ops.filter((op) => op.op === "delete")).toHaveLength(0);
+    expect(client.ops.filter((op) => op.op === "edit").at(-1)).toMatchObject({
+      messageId: "msg-2",
+      text: "Answer 3",
+    });
+  });
+
   it("never suppresses an abort intent and releases the in-flight slot if turn 1 fails", async () => {
     const client = makeProgressClient();
     const dispatchedIds: string[] = [];

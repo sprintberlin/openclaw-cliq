@@ -627,4 +627,65 @@ describe("beginCliqActiveConversationTurn (issue #385)", () => {
       beginCliqActiveConversationTurn({ accountId: "default", sessionKey: "s1", target: "  " }),
     ).toBeNull();
   });
+
+  it("signals progress-draft rotation only to active peer turns on the same lane (#432)", () => {
+    const turn1 = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    })!;
+    const turn2 = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    })!;
+    const otherTarget = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u2",
+    })!;
+    const otherAccount = beginCliqActiveConversationTurn({
+      accountId: "other",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    })!;
+    const otherSession = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u3",
+      target: "u1",
+    })!;
+
+    expect(turn2.requestPeerProgressDraftRotation()).toBe(1);
+    expect(turn1.hasProgressDraftRotation()).toBe(true);
+    expect(turn2.hasProgressDraftRotation()).toBe(false);
+    expect(otherTarget.hasProgressDraftRotation()).toBe(false);
+    expect(otherAccount.hasProgressDraftRotation()).toBe(false);
+    expect(otherSession.hasProgressDraftRotation()).toBe(false);
+
+    // Consuming clears the signal; a second steer re-arms it.
+    expect(turn1.consumeProgressDraftRotation()).toBe(true);
+    expect(turn1.consumeProgressDraftRotation()).toBe(false);
+    expect(turn1.hasProgressDraftRotation()).toBe(false);
+    expect(turn2.requestPeerProgressDraftRotation()).toBe(1);
+    expect(turn1.hasProgressDraftRotation()).toBe(true);
+
+    // Once turn1 finishes, its slot is gone and later signals cannot leak into turn3.
+    turn1.finish();
+    expect(turn1.hasProgressDraftRotation()).toBe(false);
+    expect(turn1.consumeProgressDraftRotation()).toBe(false);
+    expect(turn2.requestPeerProgressDraftRotation()).toBe(0);
+    turn2.finish();
+
+    const turn3 = beginCliqActiveConversationTurn({
+      accountId: "default",
+      sessionKey: "agent:main:cliq:direct:u1",
+      target: "u1",
+    })!;
+    expect(turn3.hadActiveTurn).toBe(false);
+    expect(turn3.hasProgressDraftRotation()).toBe(false);
+    turn3.finish();
+    otherTarget.finish();
+    otherAccount.finish();
+    otherSession.finish();
+  });
 });

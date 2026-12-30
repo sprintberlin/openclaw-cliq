@@ -2724,6 +2724,12 @@ export async function dispatchCliqInbound(params: {
       account.streamingMinEditIntervalMs ?? DEFAULT_CLIQ_STREAMING_MIN_EDIT_INTERVAL_MS,
     finalDelivery: account.streaming.finalDelivery,
     signal: turnAbortSignal,
+    progressDraftRotation: activeConversationTurn
+      ? {
+          isPending: () => activeConversationTurn!.hasProgressDraftRotation(),
+          consume: () => activeConversationTurn!.consumeProgressDraftRotation(),
+        }
+      : undefined,
     logger: getCliqDefaultLogger(),
   });
   const handleOnError =
@@ -3044,6 +3050,9 @@ export async function dispatchCliqInbound(params: {
         }),
       },
     });
+    if (hasCliqDeferredToActiveRun(runResult)) {
+      activeConversationTurn?.requestPeerProgressDraftRotation();
+    }
     turnOutcome = {
       skippedBenignly:
         isLikelyRedelivery ||
@@ -3090,6 +3099,21 @@ const CLIQ_BENIGN_SKIP_REASONS = new Set([
 
 function isCliqDeferredToActiveRun(value: unknown): boolean {
   return value === "steer" || value === "followup" || value === true;
+}
+
+function hasCliqDeferredToActiveRun(runResult: unknown): boolean {
+  if (!runResult || typeof runResult !== "object" || Array.isArray(runResult)) {
+    return false;
+  }
+  const dispatchResult = (runResult as { dispatchResult?: unknown }).dispatchResult;
+  return Boolean(
+    dispatchResult &&
+      typeof dispatchResult === "object" &&
+      !Array.isArray(dispatchResult) &&
+      isCliqDeferredToActiveRun(
+        (dispatchResult as { deferredToActiveRun?: unknown }).deferredToActiveRun,
+      ),
+  );
 }
 
 /**
@@ -3171,15 +3195,7 @@ async function isBenignlySkippedTurn(
   if (!runResult || typeof runResult !== "object" || Array.isArray(runResult)) {
     return false;
   }
-  const dispatchResult = (runResult as { dispatchResult?: unknown }).dispatchResult;
-  if (
-    dispatchResult &&
-    typeof dispatchResult === "object" &&
-    !Array.isArray(dispatchResult) &&
-    isCliqDeferredToActiveRun(
-      (dispatchResult as { deferredToActiveRun?: unknown }).deferredToActiveRun,
-    )
-  ) {
+  if (hasCliqDeferredToActiveRun(runResult)) {
     return true;
   }
   const processed = await readInboundProcessedOutcome(runResult);
