@@ -15,6 +15,10 @@ publish workflow extracts the matching section as the release notes (see
 
 - Enforce the configured inbound attachment byte limit (`channels.cliq.media.maxInboundMb`, default 20 MiB) while downloading in `CliqClient.downloadAttachment` / `downloadAttachmentUrl` instead of buffering the full response first ([#439](https://github.com/sprintberlin/openclaw-cliq/issues/439)). `prepareInboundMedia` now passes `{ maxBytes }` into the downloader, malformed or excessive `Content-Length` headers cancel the body before reading, chunked or under-reported responses stream and cancel as soon as cumulative bytes exceed the limit, and non-2xx error-body reads are capped at 8 KiB (UTF-8 boundary-safe, marked `…(truncated)` when cut). Oversized downloads still report `inbound-media-too-large` with the filename and limit and leave the rest of the turn unaffected. No new config field or OAuth scope.
 
+### Changed
+
+- Remove the mandatory GitHub issue-filing rule ("Issue Rule", "No issue, no done", "File anyway") and embedded `gh issue create` command from the bundled companion skill (`skills/cliq/SKILL.md`) ([#440](https://github.com/sprintberlin/openclaw-cliq/issues/440)). Issue filing is now optional, defaults to a local redacted draft, and requires explicit approval of the destination, title, and body before any external write; the existing redaction rules are kept as optional report-drafting guidance. Aligned the README companion-skill summary with the updated workflow and updated `src/skill-packaging.test.ts` to lock out mandatory issue-filing text across `SKILL.md` and `skills/cliq/references/`. No runtime behavior, config field, or OAuth scope changed.
+
 ## [0.7.0] - 2026-12-30
 
 ### Fixed
