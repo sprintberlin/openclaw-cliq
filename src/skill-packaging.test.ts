@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOT = join(new URL(".", import.meta.url).pathname, "..");
 const manifestPath = join(ROOT, "openclaw.plugin.json");
 const packageJsonPath = join(ROOT, "package.json");
 const skillMdPath = join(ROOT, "skills", "cliq", "SKILL.md");
+const skillReferencesDir = join(ROOT, "skills", "cliq", "references");
 const iconPath = join(ROOT, "assets", "icon.png");
 
 describe("bundled cliq companion skill packaging and manifest (issue #274)", () => {
@@ -25,11 +26,45 @@ describe("bundled cliq companion skill packaging and manifest (issue #274)", () 
     expect(content).toMatch(/^---\nname: cliq\n/);
     expect(content).toContain("Zoho Cliq Channel Operations");
     expect(content).toContain("sprintberlin/openclaw-cliq");
-    expect(content).toContain("gh issue create");
     expect(content).toContain('"config": ["channels.cliq"]');
-    expect(content).toContain("## Issue Rule");
+    expect(content).toContain("## Drafting Reports (Optional)");
+    expect(content).toContain("local redacted draft");
+    expect(content).toContain("explicit operator approval");
+    expect(content).toContain("destination");
+    expect(content).toContain("title");
+    expect(content).toContain("body");
+    for (const item of [
+      "clientSecret",
+      "refreshToken",
+      "webhookSecret",
+      "OAuth codes",
+      "message text",
+      "file content",
+      "user/chat IDs",
+      "email addresses",
+    ]) {
+      expect(content).toContain(item);
+    }
     expect(content).not.toContain("report_plugin_issue.py");
     expect(content.length).toBeLessThan(12000);
+  });
+
+  it("does not mandate unsolicited GitHub issue filing in SKILL.md or references (issue #440)", () => {
+    const files = [
+      skillMdPath,
+      ...readdirSync(skillReferencesDir)
+        .filter((name) => name.endsWith(".md"))
+        .sort()
+        .map((name) => join(skillReferencesDir, name)),
+    ];
+    expect(files.length).toBeGreaterThan(1);
+    for (const file of files) {
+      const content = readFileSync(file, "utf8");
+      expect(content, file).not.toContain("## Issue Rule");
+      expect(content, file).not.toContain("No issue, no done");
+      expect(content, file).not.toContain("File anyway");
+      expect(content, file).not.toContain("gh issue create");
+    }
   });
 });
 
