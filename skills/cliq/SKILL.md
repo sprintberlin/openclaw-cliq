@@ -117,19 +117,17 @@ For smooth interactive progress across all model tiers, configure streaming prog
 
 ## Automatic ack reactions (eyes and hourglass)
 
-The plugin reacts to inbound messages on its own: eyes (`ackReaction`, default `👀`) when a fresh turn starts, hourglass (`ackReactionActiveTurn`, default `⏳`) when the message arrives while another turn is already running on the same conversation. Nobody has to call `message(action=react)` for this, and a manual react is not a substitute.
+The plugin reacts to inbound messages on its own: eyes (`ackReaction`, default `👀`) when a fresh turn starts, hourglass (`ackReactionActiveTurn`, default `⏳`) when the message arrives while another turn is already running on the same conversation. No `message(action=react)` call is needed, and a manual react is no substitute.
 
-If DMs get no reaction, the cause is almost always scope, not the plugin. OpenClaw's global `messages.ackReactionScope` defaults to `group-mentions`, which skips DMs. Check and fix:
+If DMs get no reaction, the cause is almost always scope, not the plugin. OpenClaw's global `messages.ackReactionScope` defaults to `group-mentions`, which skips DMs. Fix:
 
 ```bash
 openclaw config get messages.ackReactionScope
-openclaw config set channels.cliq.ackReactionScope '"direct"'   # Cliq-only override, other channels keep their scope
-# or globally:
-openclaw config set messages.ackReactionScope '"all"'
+openclaw config set channels.cliq.ackReactionScope '"direct"'   # Cliq-only override
 openclaw config validate
 ```
 
-The change applies without a gateway restart. Further requirements: a user-context `refreshToken` with `ZohoCliq.messageactions.CREATE`, and `ackReaction` not set to `""` (an empty string disables both reactions). Verify with two real messages from a Cliq client: the second one, sent while the first is still running, must get the hourglass. `openclaw cliq doctor` does not check this. Reactions are add-only: the plugin never removes or rotates them.
+No gateway restart needed. Also required: a user-context `refreshToken` with `ZohoCliq.messageactions.CREATE`, and `ackReaction` not set to `""` (empty disables both). Verify with two real messages: the second, sent while the first still runs, must get the hourglass. `openclaw cliq doctor` does not check this. Reactions are add-only: the plugin never removes or rotates them.
 
 ## Single-bot topic channel
 
