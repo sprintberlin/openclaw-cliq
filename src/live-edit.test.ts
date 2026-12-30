@@ -3882,3 +3882,401 @@ describe("createLiveEditDeliver — streaming.finalDelivery: \"new\" (issue #400
     ]);
   });
 });
+
+describe("createLiveEditDeliver — progress-draft rotation on steer (issue #432)", () => {
+  function makeRotationSignal() {
+    let pending = false;
+    return {
+      set: () => {
+        pending = true;
+      },
+      rotation: {
+        isPending: () => pending,
+        consume: () => {
+          if (!pending) return false;
+          pending = false;
+          return true;
+        },
+      },
+    };
+  }
+
+  it("retires the old draft and sends one new draft on the next progress update without editing the old id", async () => {
+    const order: string[] = [];
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const baseSend = fake.sendMessage;
+    const baseDelete = fake.deleteMessage;
+    const baseEdit = fake.editMessage;
+    fake.sendMessage = vi.fn(async (o) => {
+      const res = await baseSend(o);
+      order.push(`send:${res.messageId}:${o.text}`);
+      return res;
+    });
+    fake.deleteMessage = vi.fn(async (o) => {
+      order.push(`delete:${o.messageId}`);
+      return await baseDelete(o);
+    });
+    fake.editMessage = vi.fn(async (o) => {
+      order.push(`edit:${o.messageId}:${o.text}`);
+      return await baseEdit(o);
+    });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    signal.set();
+    await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+    await deliver({ text: "Working step 3" }, { progress: true, rendered: true });
+
+    expect(order).toEqual([
+      "send:m1:Working step 1",
+      "delete:m1",
+      "send:m2:Working step 2",
+      "edit:m2:Working step 3",
+    ]);
+    expect(fake.edits.filter((e) => e.messageId === "m1")).toHaveLength(0);
+    expect(getLiveEditProgressDraftActive(deliver)).toBe(true);
+  });
+
+  it("keeps editing the single draft in place when no rotation signal is set", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+
+    expect(fake.sends).toHaveLength(1);
+    expect(fake.deletes).toHaveLength(0);
+    expect(fake.edits).toEqual([{ chatId: "chat-u1", messageId: "m1", text: "Working step 2" }]);
+  });
+
+  it("falls back to editing the old draft when delete fails, then sends the new draft", async () => {
+    const order: string[] = [];
+    const fake = makeFakeClient({ dmChatId: "chat-u1", deleteFails: true });
+    const baseSend = fake.sendMessage;
+    const baseDelete = fake.deleteMessage;
+    const baseEdit = fake.editMessage;
+    fake.sendMessage = vi.fn(async (o) => {
+      const res = await baseSend(o);
+      order.push(`send:${res.messageId}:${o.text}`);
+      return res;
+    });
+    fake.deleteMessage = vi.fn(async (o) => {
+      order.push(`delete:${o.messageId}`);
+      return await baseDelete(o);
+    });
+    fake.editMessage = vi.fn(async (o) => {
+      order.push(`edit:${o.messageId}:${o.text}`);
+      return await baseEdit(o);
+    });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    signal.set();
+    await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+
+    expect(order).toEqual([
+      "send:m1:Working step 1",
+      "delete:m1",
+      "edit:m1: ",
+      "send:m2:Working step 2",
+    ]);
+  });
+
+  it("still creates the new draft and logs a redacted progress draft unretired warn when delete and edit fallback both fail", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1", deleteFails: true });
+    const baseEdit = fake.editMessage;
+    fake.editMessage = vi.fn(async (o) => {
+      if (o.messageId === "m1") {
+        fake.edits.push(o);
+        const err = new Error("cliq: send failed [format_rejected] status=400: private-body");
+        (err as { status?: number }).status = 400;
+        (err as { kind?: string }).kind = "format_rejected";
+        throw err;
+      }
+      return await baseEdit(o);
+    });
+    const warns: string[] = [];
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+      logger: { warn: (msg) => warns.push(msg) },
+    });
+
+    await deliver({ text: "secret progress text" }, { progress: true, rendered: true });
+    signal.set();
+    await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+
+    expect(fake.sends).toHaveLength(2);
+    expect(fake.sends[1].text).toBe("Working step 2");
+    expect(getLiveEditProgressDraftActive(deliver)).toBe(true);
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toContain("[cliq] progress draft unretired:");
+    expect(warns[0]).toContain("target=dm");
+    expect(warns[0]).toContain("messageId=m1");
+    expect(warns[0]).toContain("delete=failed");
+    expect(warns[0]).not.toContain("secret progress text");
+    expect(warns[0]).not.toContain("private-body");
+  });
+
+  it("delivers the final answer cleanly after rotation for both finalDelivery edit and new", async () => {
+    for (const finalDelivery of ["edit", "new"] as const) {
+      const fake = makeFakeClient({ dmChatId: "chat-u1" });
+      const signal = makeRotationSignal();
+      const deliver = createLiveEditDeliver({
+        client: fake,
+        to: "u1",
+        isDm: true,
+        enabled: true,
+        minEditIntervalMs: 0,
+        finalDelivery,
+        progressDraftRotation: signal.rotation,
+      });
+
+      await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+      signal.set();
+      await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+      await deliver({ text: "Final answer" }, { kind: "final", final: true });
+
+      expect(fake.edits.filter((e) => e.messageId === "m1")).toHaveLength(0);
+      if (finalDelivery === "edit") {
+        expect(fake.sends).toHaveLength(2);
+        expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
+        expect(fake.edits).toEqual([{ chatId: "chat-u1", messageId: "m2", text: "Final answer" }]);
+      } else {
+        expect(fake.sends).toHaveLength(3);
+        expect(fake.sends[2].text).toBe("Final answer");
+        expect(fake.deletes).toEqual([
+          { chatId: "chat-u1", messageId: "m1" },
+          { chatId: "chat-u1", messageId: "m2" },
+        ]);
+        expect(fake.edits).toHaveLength(0);
+      }
+    }
+  });
+
+  it("consumes a pending rotation signal before sending the first draft so the second update does not rotate spuriously", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+    });
+
+    signal.set();
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+
+    expect(fake.sends).toHaveLength(1);
+    expect(fake.deletes).toHaveLength(0);
+    expect(fake.edits).toEqual([{ chatId: "chat-u1", messageId: "m1", text: "Working step 2" }]);
+  });
+
+  it("rotates an untouched thinking placeholder on the first progress update after a steer", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      initialDraft: { messageId: "ph-1", chatId: "chat-u1", text: "💭 …" },
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+    });
+
+    signal.set();
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "ph-1" }]);
+    expect(fake.edits).toHaveLength(0);
+    expect(fake.sends).toHaveLength(1);
+    expect(fake.sends[0].text).toBe("Working step 1");
+    expect(getLiveEditProgressDraftActive(deliver)).toBe(true);
+    expect(getLiveEditPlaceholderConsumed(deliver)).toBe(true);
+  });
+
+  it("respects minEditIntervalMs and 429 retry-after backoff on the rotated send (and lets flush bypass throttle)", async () => {
+    let now = 10_000;
+    const sleeps: number[] = [];
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const baseSend = fake.sendMessage;
+    let sendCalls = 0;
+    fake.sendMessage = vi.fn(async (o) => {
+      sendCalls++;
+      if (sendCalls === 2) {
+        const err = new Error("cliq: send failed [transient] status=429");
+        (err as { status?: number }).status = 429;
+        (err as { retryAfterMs?: number }).retryAfterMs = 1_250;
+        throw err;
+      }
+      return await baseSend(o);
+    });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 1_000,
+      progressDraftRotation: signal.rotation,
+      now: () => now,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        now += ms;
+      },
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    now += 300;
+    signal.set();
+    await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+
+    expect(sleeps).toEqual([700, 1_250]);
+    expect(getLiveEditDeliverStats(deliver)?.rateLimitRetries).toBe(1);
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
+    expect(fake.sends).toHaveLength(2);
+
+    // flush bypasses minEditIntervalMs on a second rotation
+    now += 200;
+    signal.set();
+    await deliver({ text: "Working step 3" }, { progress: true, flush: true, rendered: true });
+    expect(sleeps).toEqual([700, 1_250]);
+    expect(fake.deletes).toEqual([
+      { chatId: "chat-u1", messageId: "m1" },
+      { chatId: "chat-u1", messageId: "m2" },
+    ]);
+    expect(fake.sends).toHaveLength(3);
+  });
+
+  it("aborts a pending throttled progress edit without editing the old id when rotation arrives", async () => {
+    let now = 20_000;
+    let sleepCalls = 0;
+    let releaseFirstSleep: (() => void) | undefined;
+    const sleeps: number[] = [];
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 1_000,
+      progressDraftRotation: signal.rotation,
+      now: () => now,
+      sleep: async (ms) => {
+        sleepCalls++;
+        sleeps.push(ms);
+        if (sleepCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstSleep = resolve;
+          });
+          return;
+        }
+        now += ms;
+      },
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    const pendingEdit = deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+    await vi.waitFor(() => expect(releaseFirstSleep).toBeDefined());
+
+    signal.set();
+    const rotatedUpdate = deliver({ text: "Working step 3" }, { progress: true, rendered: true });
+    await Promise.all([pendingEdit, rotatedUpdate]);
+
+    expect(fake.edits).toHaveLength(0);
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
+    expect(fake.sends.map((s) => s.text)).toEqual(["Working step 1", "Working step 3"]);
+    expect(sleeps).toEqual([1_000, 1_000]);
+    releaseFirstSleep?.();
+  });
+
+  it("does not post a stale rotated progress draft when a final reply arrives during the rotation throttle wait", async () => {
+    let now = 30_000;
+    let releaseSleep: (() => void) | undefined;
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 1_000,
+      progressDraftRotation: signal.rotation,
+      now: () => now,
+      sleep: async () => {
+        await new Promise<void>((resolve) => {
+          releaseSleep = resolve;
+        });
+      },
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    signal.set();
+    const rotated = deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+    await vi.waitFor(() => expect(releaseSleep).toBeDefined());
+
+    const final = deliver({ text: "Final answer" }, { kind: "final", final: true });
+    await Promise.all([rotated, final]);
+
+    expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
+    expect(fake.edits).toHaveLength(0);
+    expect(fake.sends.map((s) => s.text)).toEqual(["Working step 1", "Final answer"]);
+    releaseSleep?.();
+  });
+
+  it("resolves group chatId and rotates channel progress drafts cleanly", async () => {
+    const fake = makeFakeClient({ channelChatId: "CT_team" });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "team",
+      isDm: false,
+      enabled: true,
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    signal.set();
+    await deliver({ text: "Working step 2" }, { progress: true, rendered: true });
+    await deliver({ text: "Channel final" }, { kind: "final", final: true });
+
+    expect(fake.deletes).toEqual([{ chatId: "CT_team", messageId: "m1" }]);
+    expect(fake.edits).toEqual([{ chatId: "CT_team", messageId: "m2", text: "Channel final" }]);
+    expect(fake.sends).toHaveLength(2);
+  });
+});

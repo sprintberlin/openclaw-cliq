@@ -307,26 +307,51 @@ export interface CliqContentTurn {
 
 export interface CliqActiveConversationTurn {
   hadActiveTurn: boolean;
+  /**
+   * Whether an overlapping steer or follow-up admission signaled this turn to
+   * rotate its progress draft before the next progress update (issue #432).
+   * Does not consume the signal.
+   */
+  hasProgressDraftRotation: () => boolean;
+  /**
+   * Consume a pending progress-draft rotation signal for this turn (issue
+   * #432). Returns `true` at most once per signal, and `false` after
+   * `finish()`.
+   */
+  consumeProgressDraftRotation: () => boolean;
+  /**
+   * Signal all *other* currently active turns on this same conversation lane
+   * to rotate their progress draft before their next progress update (issue
+   * #432). Returns the number of active peer turns signaled.
+   */
+  requestPeerProgressDraftRotation: () => number;
   finish: () => void;
 }
 
-const activeConversationTurns = new Map<string, number>();
+interface ActiveConversationTurnSlot {
+  rotationRequested: boolean;
+  finished: boolean;
+}
+
+const activeConversationTurns = new Map<string, Set<ActiveConversationTurnSlot>>();
 
 /**
  * Track active in-flight DM and channel turns per `(accountId, sessionKey,
  * target)` so a second message arriving while turn 1 is still active does not
  * post an eager thinking placeholder that Core will immediately strand when
- * accepting the message as a steer or deferred follow-up (issues #385, #411).
+ * accepting the message as a steer or deferred follow-up (issues #385, #411),
+ * and so a steer/follow-up admission can signal the active peer turn to rotate
+ * its progress draft to a new message below the user's message (issue #432).
  *
  * Distinct from {@link beginCliqInFlightEventTurn} (#363), which suppresses
  * identical-content `evt:` retries from dispatching a second agent run: this
  * helper never suppresses dispatch — it only reports whether an earlier turn
- * is already active on the same conversation lane so the caller can skip
- * posting a second placeholder and select the active-turn reaction.
+ * is already active on the same conversation lane and carries per-turn
+ * rotation signals scoped strictly to active peers on that lane.
  *
- * Strictly in-flight only: `finish()` decrements the counter and clears the
- * entry when the last overlapping turn settles, so sequential turns always
- * get a fresh placeholder.
+ * Strictly in-flight only: `finish()` removes this turn's slot and clears the
+ * lane entry when the last overlapping turn settles, so sequential turns
+ * always get a fresh placeholder and never inherit a stale rotation signal.
  */
 export function beginCliqActiveConversationTurn(params: {
   accountId: string | null | undefined;
@@ -338,17 +363,44 @@ export function beginCliqActiveConversationTurn(params: {
   if (!session || !target) return null;
   const ns = params.accountId ?? "default";
   const key = `cliq:${ns}:active:${session}:${target}`;
-  const active = activeConversationTurns.get(key) ?? 0;
-  activeConversationTurns.set(key, active + 1);
-  let finished = false;
+  let slots = activeConversationTurns.get(key);
+  const hadActiveTurn = (slots?.size ?? 0) > 0;
+  if (!slots) {
+    slots = new Set();
+    activeConversationTurns.set(key, slots);
+  }
+  const slot: ActiveConversationTurnSlot = {
+    rotationRequested: false,
+    finished: false,
+  };
+  slots.add(slot);
   return {
-    hadActiveTurn: active > 0,
+    hadActiveTurn,
+    hasProgressDraftRotation: () => !slot.finished && slot.rotationRequested,
+    consumeProgressDraftRotation: () => {
+      if (slot.finished || !slot.rotationRequested) return false;
+      slot.rotationRequested = false;
+      return true;
+    },
+    requestPeerProgressDraftRotation: () => {
+      const current = activeConversationTurns.get(key);
+      if (!current) return 0;
+      let signaled = 0;
+      for (const other of current) {
+        if (other === slot || other.finished) continue;
+        other.rotationRequested = true;
+        signaled++;
+      }
+      return signaled;
+    },
     finish: () => {
-      if (finished) return;
-      finished = true;
-      const current = activeConversationTurns.get(key) ?? 0;
-      if (current <= 1) activeConversationTurns.delete(key);
-      else activeConversationTurns.set(key, current - 1);
+      if (slot.finished) return;
+      slot.finished = true;
+      slot.rotationRequested = false;
+      const current = activeConversationTurns.get(key);
+      if (!current) return;
+      current.delete(slot);
+      if (current.size === 0) activeConversationTurns.delete(key);
     },
   };
 }

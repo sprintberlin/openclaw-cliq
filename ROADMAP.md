@@ -57,6 +57,12 @@
   placeholder → progress → final with no stale draft, and whether the Cliq client redraws each
   edit (separate from HTTP 204 acceptance). Mara must stay on Tier-1 afterwards. Needs the live
   hosts, so it stays a human step.
+- **Progress-draft rotation on mid-turn steer live acceptance (#432).** On a real DM with
+  `streaming.mode: "progress"`, start a long turn with tool work, wait until the progress draft
+  exists, send a second DM mid-turn so Core admits it as `steer`, and confirm the next progress
+  update appears as a new message below that DM and the old draft is retired (deleted or edited
+  away) with no further edit on the previous message id. Record only redacted evidence (log lines,
+  no message text, no ids). Needs a live host, so it stays a human step.
 ## Phase 4 — Programmatic Cliq via v3 CRUD
 
 v3 adds CRUD endpoints v2 never had (bots, slash commands, message actions, widgets, schedulers).

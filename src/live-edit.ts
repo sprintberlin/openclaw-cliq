@@ -178,6 +178,16 @@ export interface LiveEditDeliverOptions {
    * stops further edits or fallback sends on this turn.
    */
   signal?: AbortSignal;
+  /**
+   * Optional per-turn rotation signal set when an overlapping steer or
+   * follow-up admission arrives on this lane (issue #432). On the next
+   * progress update, any existing draft is retired (delete with edit fallback)
+   * and replaced by a new draft message below the user's message.
+   */
+  progressDraftRotation?: {
+    isPending: () => boolean;
+    consume: () => boolean;
+  };
   logger?: CliqLogger;
 }
 
@@ -374,6 +384,13 @@ export function createLiveEditDeliver(
   let editInFlight: Promise<EditOutcome> | null = null;
   /** Serializes an initial sendNew so overlapping delivers without a placeholder cannot mint two drafts. */
   let sendNewInFlight: Promise<void> | null = null;
+  /** Serializes progress-draft rotation triggered by a steer/follow-up admission (issue #432). */
+  let rotationInFlight: Promise<void> | null = null;
+  let rotatePending = false;
+  let rotationTextSent = false;
+  let pendingRotationText: string | undefined;
+  let pendingRotationFlush = false;
+  let finalReplyEntered = false;
   /** Newest rendered text waiting to be written after the in-flight PUT. */
   let pendingDraftText: string | undefined;
   let pendingDraftIsFinal = false;
@@ -385,10 +402,24 @@ export function createLiveEditDeliver(
   let uneditableProgressInFlight: Promise<void> | undefined;
   let replyStarted = false;
   let wakeThrottle: (() => void) | undefined;
+  let wakeRotationWait: (() => void) | undefined;
+
+  const isRotationPending = (): boolean =>
+    rotatePending || opts.progressDraftRotation?.isPending() === true;
+  const consumeRotation = (): boolean => {
+    const local = rotatePending;
+    rotatePending = false;
+    const external = opts.progressDraftRotation?.consume() === true;
+    return local || external;
+  };
 
   type FallbackReason = "edit_failed" | "chat_id_unavailable" | "draft_uneditable";
   type EditFailure = { ok: false; reason: FallbackReason; error?: unknown };
-  type EditOutcome = { ok: true } | EditFailure | { ok: false; reason: "aborted" };
+  type EditOutcome =
+    | { ok: true }
+    | EditFailure
+    | { ok: false; reason: "aborted" }
+    | { ok: false; reason: "rotated" };
   const targetKind = isDm ? "dm" : "channel";
   const runFallback = async <T>(
     reason: FallbackReason,
@@ -497,7 +528,7 @@ export function createLiveEditDeliver(
       final: true,
       allowShrink: true,
     });
-    if (!outcome.ok && outcome.reason === "aborted") return;
+    if (!outcome.ok && (outcome.reason === "aborted" || outcome.reason === "rotated")) return;
     if (outcome.ok) {
       if (clearOpts?.anyDraft) {
         sealDraft();
@@ -636,14 +667,38 @@ export function createLiveEditDeliver(
   /** Send a fresh message and make it the current draft. */
   const sendNew = async (
     text: string,
-    sendOpts: { rendered?: boolean; progress?: boolean } = {},
+    sendOpts: { rendered?: boolean; progress?: boolean; retryRateLimit?: boolean } = {},
   ): Promise<void> => {
+    const sendWithRateLimit = async (messageText: string) => {
+      if (!sendOpts.retryRateLimit) {
+        return await client.sendMessage({ to, text: messageText, isDm });
+      }
+      for (let attempt = 0; ; attempt++) {
+        if (signal?.aborted) return undefined;
+        try {
+          return await client.sendMessage({ to, text: messageText, isDm });
+        } catch (err) {
+          const rateLimited = readEditRateLimit(err);
+          if (rateLimited && attempt < MAX_EDIT_RATE_LIMIT_RETRIES) {
+            if (signal?.aborted) return undefined;
+            stats.rateLimitRetries++;
+            const waited = await waitMsWithAbort(
+              rateLimited.retryAfterMs ?? DEFAULT_EDIT_RATE_LIMIT_BACKOFF_MS,
+            );
+            if (waited === "aborted" || signal?.aborted) return undefined;
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
     const run = (async () => {
     const rich = sendOpts.rendered === true ? text : markdownToCliq(text);
     const chunks = chunkMessage(rich, limit);
     if (chunks.length === 1) {
       // Fits in one message → becomes the editable draft.
-      const result = await client.sendMessage({ to, text: chunks[0], isDm });
+      const result = await sendWithRateLimit(chunks[0]);
+      if (!result) return;
       stats.sends++;
       if (!isDm && !result.messageId) {
         // This specific message has no editable ref. Do not create repeated
@@ -711,7 +766,12 @@ export function createLiveEditDeliver(
    */
   const editDraft = async (
     richText: string,
-    editOpts: { throttle?: boolean; final?: boolean; allowShrink?: boolean } = {},
+    editOpts: {
+      throttle?: boolean;
+      final?: boolean;
+      allowShrink?: boolean;
+      abortOnRotation?: boolean;
+    } = {},
   ): Promise<EditOutcome> => {
     if (signal?.aborted) return { ok: false, reason: "aborted" };
     if (!draftMessageId || !draftChatId) return { ok: false, reason: "chat_id_unavailable" };
@@ -728,7 +788,7 @@ export function createLiveEditDeliver(
       return { ok: true };
     }
     if (!editOpts.throttle) {
-      return performEdit(richText);
+      return performEdit(richText, { abortOnRotation: editOpts.abortOnRotation });
     }
     // An older, shorter draft arriving after a newer one is already applied
     // (or pending) must never overwrite it.
@@ -771,6 +831,11 @@ export function createLiveEditDeliver(
             if (waited === "aborted" || signal?.aborted) {
               return { ok: false, reason: "aborted" };
             }
+            if (editOpts.abortOnRotation && !isFinal && !pendingDraftIsFinal && isRotationPending()) {
+              pendingDraftText = undefined;
+              pendingDraftIsFinal = false;
+              return { ok: false, reason: "rotated" };
+            }
             if (pendingDraftText !== undefined) {
               target = pendingDraftText;
               isFinal = pendingDraftIsFinal;
@@ -780,13 +845,25 @@ export function createLiveEditDeliver(
           }
         }
         if (signal?.aborted) return { ok: false, reason: "aborted" };
+        if (editOpts.abortOnRotation && !isFinal && !pendingDraftIsFinal && isRotationPending()) {
+          pendingDraftText = undefined;
+          pendingDraftIsFinal = false;
+          return { ok: false, reason: "rotated" };
+        }
         if (appliedDraftText === target) {
           stats.skippedUnchanged++;
           return { ok: true };
         }
-        const outcome = await performEdit(target);
+        const outcome = await performEdit(target, {
+          abortOnRotation: editOpts.abortOnRotation && !isFinal,
+        });
         if (!outcome.ok) return outcome;
         if (signal?.aborted) return { ok: false, reason: "aborted" };
+        if (editOpts.abortOnRotation && !isFinal && !pendingDraftIsFinal && isRotationPending()) {
+          pendingDraftText = undefined;
+          pendingDraftIsFinal = false;
+          return { ok: false, reason: "rotated" };
+        }
         if (pendingDraftText === undefined) return { ok: true };
         target = pendingDraftText;
         isFinal = pendingDraftIsFinal;
@@ -803,11 +880,19 @@ export function createLiveEditDeliver(
   };
 
   /** Issue one edit call, honoring a Cliq 429 with a bounded backoff retry. */
-  const performEdit = async (richText: string): Promise<EditOutcome> => {
+  const performEdit = async (
+    richText: string,
+    performOpts?: { abortOnRotation?: boolean },
+  ): Promise<EditOutcome> => {
     if (signal?.aborted) return { ok: false, reason: "aborted" };
     if (!draftMessageId || !draftChatId) return { ok: false, reason: "chat_id_unavailable" };
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) return { ok: false, reason: "aborted" };
+      if (performOpts?.abortOnRotation && isRotationPending()) {
+        pendingDraftText = undefined;
+        pendingDraftIsFinal = false;
+        return { ok: false, reason: "rotated" };
+      }
       try {
         await client.editMessage({
           chatId: draftChatId,
@@ -822,6 +907,11 @@ export function createLiveEditDeliver(
         const rateLimited = readEditRateLimit(err);
         if (rateLimited && attempt < MAX_EDIT_RATE_LIMIT_RETRIES) {
           if (signal?.aborted) return { ok: false, reason: "aborted" };
+          if (performOpts?.abortOnRotation && isRotationPending()) {
+            pendingDraftText = undefined;
+            pendingDraftIsFinal = false;
+            return { ok: false, reason: "rotated" };
+          }
           stats.rateLimitRetries++;
           const waited = await waitMsWithAbort(
             rateLimited.retryAfterMs ?? DEFAULT_EDIT_RATE_LIMIT_BACKOFF_MS,
@@ -832,6 +922,11 @@ export function createLiveEditDeliver(
           continue;
         }
         if (signal?.aborted) return { ok: false, reason: "aborted" };
+        if (performOpts?.abortOnRotation && isRotationPending()) {
+          pendingDraftText = undefined;
+          pendingDraftIsFinal = false;
+          return { ok: false, reason: "rotated" };
+        }
         return await recoverEdit(richText, err);
       }
     }
@@ -1114,7 +1209,7 @@ export function createLiveEditDeliver(
             sealDraft();
             return;
           }
-          if (edited.reason === "aborted") return;
+          if (edited.reason === "aborted" || edited.reason === "rotated") return;
           stats.editFailures++;
           await safeDeleteDraft();
           await runFallback(edited.reason, edited.error, async () => {
@@ -1133,6 +1228,88 @@ export function createLiveEditDeliver(
       }
     });
   }
+
+  /**
+   * Freeze and retire the active progress (or placeholder) draft after a steer
+   * or follow-up admission on this lane (issue #432), then send a fresh draft
+   * message below the user's message while honoring `minEditIntervalMs` and
+   * 429 backoff.
+   */
+  const rotateProgressDraft = async (
+    initialText: string,
+    rotateOpts: { flush: boolean },
+  ): Promise<void> => {
+    pendingRotationText = initialText;
+    pendingRotationFlush = pendingRotationFlush || rotateOpts.flush;
+    rotationTextSent = false;
+    const run = (async () => {
+      consumeRotation();
+      if (draftMessageId) {
+        const label =
+          progressDraftActive || progressDraftStale
+            ? "progress draft"
+            : "thinking placeholder";
+        progressDraftActive = false;
+        progressDraftStale = true;
+        await deleteProgressDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
+          anyDraft: true,
+          allowEditFallback: opts.initialDraftEditable !== false,
+          label,
+        });
+      }
+      if (signal?.aborted || finalReplyEntered) return;
+      if (!pendingRotationFlush && minEditIntervalMs > 0 && lastEditAt !== undefined) {
+        const waitMs = lastEditAt + minEditIntervalMs - now();
+        if (waitMs > 0) {
+          const waited = await waitMsWithAbort(waitMs, {
+            registerWake: (wake) => {
+              wakeRotationWait = wake;
+            },
+          });
+          wakeRotationWait = undefined;
+          if (waited === "aborted" || signal?.aborted || finalReplyEntered) return;
+        }
+      }
+      if (!isDm) {
+        if (inboundGroupChatId) {
+          draftChatId = inboundGroupChatId;
+          draftChatIdResolved = true;
+        } else {
+          try {
+            draftChatId = (await client.resolveChannelChatId(to)) ?? undefined;
+          } catch {
+            draftChatId = undefined;
+          }
+          draftChatIdResolved = true;
+        }
+        if (!draftChatId) {
+          progressDraftDisabled = true;
+          return;
+        }
+      }
+      const targetText = pendingRotationText ?? initialText;
+      pendingRotationText = undefined;
+      pendingRotationFlush = false;
+      rotationTextSent = true;
+      await sendNew(targetText, {
+        rendered: true,
+        progress: true,
+        retryRateLimit: true,
+      });
+    })();
+    rotationInFlight = run;
+    try {
+      await run;
+    } finally {
+      wakeRotationWait = undefined;
+      if (rotationInFlight === run) {
+        rotationInFlight = null;
+        rotationTextSent = false;
+        pendingRotationText = undefined;
+        pendingRotationFlush = false;
+      }
+    }
+  };
 
   const returned = async (
     payload: {
@@ -1153,16 +1330,37 @@ export function createLiveEditDeliver(
       !isSnapshot &&
       info?.failureNotice !== true &&
       isFinalBlock;
-    if (
-      opts.uneditableGroupPlaceholderSent &&
-      !isProgress &&
-      !isSnapshot &&
-      (payload.text || payload.mediaUrl || payload.mediaUrls?.length || payload.channelData)
-    ) {
+    const hasReplyContent = Boolean(
+      payload.text || payload.mediaUrl || payload.mediaUrls?.length || payload.channelData,
+    );
+    if (!isProgress && !isSnapshot && hasReplyContent) {
+      finalReplyEntered = true;
+      wakeRotationWait?.();
+      wakeRotationWait = undefined;
+    }
+    if (opts.uneditableGroupPlaceholderSent && !isProgress && !isSnapshot && hasReplyContent) {
       // Close the progress lane before waiting: later events must not post
       // after the answer, including card-only and media-only replies.
       replyStarted = true;
       if (uneditableProgressInFlight) await uneditableProgressInFlight.catch(() => {});
+    }
+    if (rotationInFlight) {
+      if (isProgress && !rotationTextSent && payload.text) {
+        const rich = info?.rendered === true ? payload.text : markdownToCliq(payload.text);
+        const clipped = clipRenderedToLimit(rich);
+        if (clipped) {
+          pendingRotationText = clipped;
+          pendingRotationFlush = pendingRotationFlush || info?.flush === true;
+          if (info?.flush === true) {
+            wakeRotationWait?.();
+            wakeRotationWait = undefined;
+          }
+          await rotationInFlight.catch(() => {});
+          return;
+        }
+      }
+      await rotationInFlight.catch(() => {});
+      if (signal?.aborted) return;
     }
     if (sendNewInFlight) {
       await sendNewInFlight.catch(() => {});
@@ -1225,6 +1423,9 @@ export function createLiveEditDeliver(
         return;
       }
       if (!draftMessageId) {
+        // Consume any pending rotation signal before posting the first draft so
+        // it cannot spuriously rotate a message that is already below the steer.
+        consumeRotation();
         if (!isDm) {
           if (inboundGroupChatId) {
             draftChatId = inboundGroupChatId;
@@ -1245,6 +1446,29 @@ export function createLiveEditDeliver(
         await sendNew(clipped, { rendered: true, progress: true });
         return;
       }
+      if (isRotationPending()) {
+        if (editInFlight) {
+          rotatePending = true;
+          pendingRotationText = clipped;
+          pendingRotationFlush = pendingRotationFlush || info?.flush === true;
+          wakeThrottle?.();
+          wakeThrottle = undefined;
+          await editInFlight.catch(() => {});
+          if (signal?.aborted || finalReplyEntered) return;
+          if (rotationInFlight) {
+            await rotationInFlight.catch(() => {});
+            return;
+          }
+          if (isRotationPending()) {
+            await rotateProgressDraft(pendingRotationText ?? clipped, {
+              flush: pendingRotationFlush || info?.flush === true,
+            });
+          }
+          return;
+        }
+        await rotateProgressDraft(clipped, { flush: info?.flush === true });
+        return;
+      }
       if (!draftChatId) {
         const chatId = await resolveDraftChatId();
         if (!chatId) {
@@ -1257,6 +1481,7 @@ export function createLiveEditDeliver(
         throttle: info?.flush !== true,
         final: info?.flush === true,
         allowShrink: true,
+        abortOnRotation: true,
       });
       if (progressOutcome.ok) {
         progressDraftActive = true;
@@ -1264,6 +1489,23 @@ export function createLiveEditDeliver(
         return;
       }
       if (progressOutcome.reason === "aborted") return;
+      if (progressOutcome.reason === "rotated") {
+        if (rotationInFlight) {
+          await rotationInFlight.catch(() => {});
+          return;
+        }
+        if (pendingRotationText !== undefined) return;
+        await rotateProgressDraft(clipped, { flush: info?.flush === true });
+        return;
+      }
+      if (pendingRotationText !== undefined || isRotationPending()) {
+        if (rotationInFlight) {
+          await rotationInFlight.catch(() => {});
+        } else if (pendingRotationText === undefined) {
+          await rotateProgressDraft(clipped, { flush: info?.flush === true });
+        }
+        return;
+      }
       stats.editFailures++;
       progressDraftActive = false;
       progressDraftStale = Boolean(draftMessageId);
@@ -1367,7 +1609,7 @@ export function createLiveEditDeliver(
           sealDraft();
           return;
         }
-        if (edited.reason === "aborted") return;
+        if (edited.reason === "aborted" || edited.reason === "rotated") return;
         stats.editFailures++;
         await safeDeleteDraft();
         await runFallback(edited.reason, edited.error, async () => {
@@ -1427,6 +1669,17 @@ export function createLiveEditDeliver(
       return;
     }
     if (edited.reason === "aborted") return;
+    if (edited.reason === "rotated") {
+      placeholderConsumed = true;
+      await deleteProgressDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
+        anyDraft: true,
+        allowEditFallback: opts.initialDraftEditable !== false,
+        label: hadProgressDraft ? "progress draft" : "thinking placeholder",
+      });
+      if (signal?.aborted) return;
+      await sendNew(candidate);
+      return;
+    }
     if (!isSnapshot) accumulated = candidate;
     stats.editFailures++;
     if (hadPlaceholderPending || hadProgressDraft) {
