@@ -730,6 +730,7 @@ export function createLiveEditDeliver(
       if (sendOpts.progress === true) {
         if (draftMessageId && draftChatId) {
           progressDraftActive = true;
+          progressDraftStale = false;
           placeholderConsumed = true;
         } else {
           progressDraftDisabled = true;
@@ -882,10 +883,16 @@ export function createLiveEditDeliver(
   /** Issue one edit call, honoring a Cliq 429 with a bounded backoff retry. */
   const performEdit = async (
     richText: string,
-    performOpts?: { abortOnRotation?: boolean },
+    performOpts?: {
+      abortOnRotation?: boolean;
+      target?: { messageId: string; chatId: string };
+    },
   ): Promise<EditOutcome> => {
+    const targetRef = performOpts?.target;
+    const messageId = targetRef?.messageId ?? draftMessageId;
+    const chatId = targetRef?.chatId ?? draftChatId;
     if (signal?.aborted) return { ok: false, reason: "aborted" };
-    if (!draftMessageId || !draftChatId) return { ok: false, reason: "chat_id_unavailable" };
+    if (!messageId || !chatId) return { ok: false, reason: "chat_id_unavailable" };
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) return { ok: false, reason: "aborted" };
       if (performOpts?.abortOnRotation && isRotationPending()) {
@@ -895,13 +902,15 @@ export function createLiveEditDeliver(
       }
       try {
         await client.editMessage({
-          chatId: draftChatId,
-          messageId: draftMessageId,
+          chatId,
+          messageId,
           text: richText,
         });
         stats.edits++;
-        appliedDraftText = richText;
-        lastEditAt = now();
+        if (!targetRef) {
+          appliedDraftText = richText;
+          lastEditAt = now();
+        }
         return { ok: true };
       } catch (err) {
         const rateLimited = readEditRateLimit(err);
@@ -927,7 +936,7 @@ export function createLiveEditDeliver(
           pendingDraftIsFinal = false;
           return { ok: false, reason: "rotated" };
         }
-        return await recoverEdit(richText, err);
+        return await recoverEdit(richText, err, targetRef);
       }
     }
   };
@@ -936,22 +945,29 @@ export function createLiveEditDeliver(
    * One-shot group recovery for a failed edit: the canonical chat id may
    * differ from the resolved one (see `listChatMessages` in the module docs).
    */
-  const recoverEdit = async (richText: string, cause: unknown): Promise<EditOutcome> => {
-    if (!isDm && draftChatId) {
+  const recoverEdit = async (
+    richText: string,
+    cause: unknown,
+    targetRef?: { messageId: string; chatId: string },
+  ): Promise<EditOutcome> => {
+    const messageId = targetRef?.messageId ?? draftMessageId;
+    const chatId = targetRef?.chatId ?? draftChatId;
+    if (!isDm && chatId && messageId) {
       try {
-        const recent = await client.listChatMessages(draftChatId, { limit: 50 });
-        const match = recent.find((m) => m.messageId === draftMessageId);
-        if (match && match.chatId && match.chatId !== draftChatId) {
-          if (!draftMessageId) return { ok: false, reason: "edit_failed", error: cause };
+        const recent = await client.listChatMessages(chatId, { limit: 50 });
+        const match = recent.find((m) => m.messageId === messageId);
+        if (match && match.chatId && match.chatId !== chatId) {
           await client.editMessage({
             chatId: match.chatId,
-            messageId: draftMessageId,
+            messageId,
             text: richText,
           });
-          draftChatId = match.chatId;
           stats.edits++;
-          appliedDraftText = richText;
-          lastEditAt = now();
+          if (!targetRef) {
+            draftChatId = match.chatId;
+            appliedDraftText = richText;
+            lastEditAt = now();
+          }
           return { ok: true };
         }
       } catch {
@@ -1230,10 +1246,54 @@ export function createLiveEditDeliver(
   }
 
   /**
-   * Freeze and retire the active progress (or placeholder) draft after a steer
-   * or follow-up admission on this lane (issue #432), then send a fresh draft
-   * message below the user's message while honoring `minEditIntervalMs` and
-   * 429 backoff.
+   * Retire a superseded draft reference without touching the newly active
+   * draft state (mirrors deferred retirement in Core/Telegram/Slack while
+   * keeping Zoho Cliq's edit fallback and redacted unretired warning).
+   */
+  const retireDraftRef = async (
+    ref: { messageId: string; chatId?: string; label: string },
+    retireOpts?: { fallbackText?: string; allowEditFallback?: boolean },
+  ): Promise<void> => {
+    let deleted = false;
+    if (ref.chatId) {
+      try {
+        deleted = await cleanupDeleteMessage(client, {
+          chatId: ref.chatId,
+          messageId: ref.messageId,
+        });
+      } catch {
+        deleted = false;
+      }
+    }
+    if (deleted) return;
+    if (retireOpts?.allowEditFallback === false) {
+      opts.logger?.warn?.(
+        `[cliq] ${ref.label} unretired: target=${targetKind} messageId=${ref.messageId} delete=failed edit=skipped_uneditable`,
+      );
+      return;
+    }
+    const outcome: EditOutcome = ref.chatId
+      ? await performEdit(retireOpts?.fallbackText ?? CLIQ_CARD_PLACEHOLDER_FINAL, {
+          target: { messageId: ref.messageId, chatId: ref.chatId },
+        })
+      : { ok: false, reason: "chat_id_unavailable" };
+    if (outcome.ok || outcome.reason === "aborted" || outcome.reason === "rotated") return;
+    const editDetail = outcome.error
+      ? formatCleanupEditErrorForLog(outcome.error)
+      : outcome.reason;
+    opts.logger?.warn?.(
+      `[cliq] ${ref.label} unretired: target=${targetKind} messageId=${ref.messageId} delete=failed edit=${editDetail}`,
+    );
+  };
+
+  /**
+   * Freeze the active progress (or placeholder) draft after a steer or
+   * follow-up admission on this lane (issue #432), wait out the throttle
+   * window (`resetMessage("keep")` semantics from Slack), send the replacement
+   * draft FIRST (deferred retirement from Telegram
+   * `rotateToNewMessageDeferringDelete`, Slack `lifecycle.retire(..., { defer: true })`,
+   * and Cliq learning 185), and only then retire the previous draft so a
+   * failed send or arriving final reply never deletes the active bubble early.
    */
   const rotateProgressDraft = async (
     initialText: string,
@@ -1243,20 +1303,6 @@ export function createLiveEditDeliver(
     pendingRotationFlush = pendingRotationFlush || rotateOpts.flush;
     rotationTextSent = false;
     const run = (async () => {
-      consumeRotation();
-      if (draftMessageId) {
-        const label =
-          progressDraftActive || progressDraftStale
-            ? "progress draft"
-            : "thinking placeholder";
-        progressDraftActive = false;
-        progressDraftStale = true;
-        await deleteProgressDraft(CLIQ_CARD_PLACEHOLDER_FINAL, {
-          anyDraft: true,
-          allowEditFallback: opts.initialDraftEditable !== false,
-          label,
-        });
-      }
       if (signal?.aborted || finalReplyEntered) return;
       if (!pendingRotationFlush && minEditIntervalMs > 0 && lastEditAt !== undefined) {
         const waitMs = lastEditAt + minEditIntervalMs - now();
@@ -1270,32 +1316,59 @@ export function createLiveEditDeliver(
           if (waited === "aborted" || signal?.aborted || finalReplyEntered) return;
         }
       }
+      const superseded = draftMessageId
+        ? {
+            messageId: draftMessageId,
+            chatId: draftChatId ?? (await resolveDraftChatId()),
+            label:
+              progressDraftActive || progressDraftStale
+                ? "progress draft"
+                : "thinking placeholder",
+          }
+        : undefined;
       if (!isDm) {
+        let nextChatId: string | undefined;
         if (inboundGroupChatId) {
-          draftChatId = inboundGroupChatId;
-          draftChatIdResolved = true;
+          nextChatId = inboundGroupChatId;
         } else {
           try {
-            draftChatId = (await client.resolveChannelChatId(to)) ?? undefined;
+            nextChatId = (await client.resolveChannelChatId(to)) ?? undefined;
           } catch {
-            draftChatId = undefined;
+            nextChatId = undefined;
           }
-          draftChatIdResolved = true;
         }
-        if (!draftChatId) {
+        if (!nextChatId) {
           progressDraftDisabled = true;
           return;
         }
+        draftChatId = nextChatId;
+        draftChatIdResolved = true;
       }
+      consumeRotation();
       const targetText = pendingRotationText ?? initialText;
       pendingRotationText = undefined;
       pendingRotationFlush = false;
       rotationTextSent = true;
-      await sendNew(targetText, {
-        rendered: true,
-        progress: true,
-        retryRateLimit: true,
-      });
+      try {
+        await sendNew(targetText, {
+          rendered: true,
+          progress: true,
+          retryRateLimit: true,
+        });
+      } catch (err) {
+        // Keep the superseded draft intact and leave rotation armed so the
+        // next progress update retries a new send instead of editing above the steer.
+        rotatePending = true;
+        throw err;
+      }
+      if (signal?.aborted) return;
+      if (superseded && superseded.messageId !== draftMessageId) {
+        placeholderConsumed = true;
+        await retireDraftRef(superseded, {
+          fallbackText: CLIQ_CARD_PLACEHOLDER_FINAL,
+          allowEditFallback: opts.initialDraftEditable !== false,
+        });
+      }
     })();
     rotationInFlight = run;
     try {

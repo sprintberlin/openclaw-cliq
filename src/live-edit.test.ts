@@ -3937,8 +3937,8 @@ describe("createLiveEditDeliver — progress-draft rotation on steer (issue #432
 
     expect(order).toEqual([
       "send:m1:Working step 1",
-      "delete:m1",
       "send:m2:Working step 2",
+      "delete:m1",
       "edit:m2:Working step 3",
     ]);
     expect(fake.edits.filter((e) => e.messageId === "m1")).toHaveLength(0);
@@ -4000,9 +4000,9 @@ describe("createLiveEditDeliver — progress-draft rotation on steer (issue #432
 
     expect(order).toEqual([
       "send:m1:Working step 1",
+      "send:m2:Working step 2",
       "delete:m1",
       "edit:m1: ",
-      "send:m2:Working step 2",
     ]);
   });
 
@@ -4252,10 +4252,52 @@ describe("createLiveEditDeliver — progress-draft rotation on steer (issue #432
     const final = deliver({ text: "Final answer" }, { kind: "final", final: true });
     await Promise.all([rotated, final]);
 
+    // Core/Telegram/Slack deferred retirement: because final arrived before the
+    // replacement draft sent, m1 was never prematurely deleted and receives the
+    // final edit in place under default finalDelivery: "edit".
+    expect(fake.deletes).toHaveLength(0);
+    expect(fake.sends.map((s) => s.text)).toEqual(["Working step 1"]);
+    expect(fake.edits).toEqual([{ chatId: "chat-u1", messageId: "m1", text: "Final answer" }]);
+    releaseSleep?.();
+  });
+
+  it("keeps the previous draft intact when the rotated send fails and retries rotation on the next progress update", async () => {
+    const fake = makeFakeClient({ dmChatId: "chat-u1" });
+    const baseSend = fake.sendMessage;
+    let sendCalls = 0;
+    fake.sendMessage = vi.fn(async (o) => {
+      sendCalls++;
+      if (sendCalls === 2) {
+        throw new Error("cliq: send failed [fatal] status=500");
+      }
+      return await baseSend(o);
+    });
+    const signal = makeRotationSignal();
+    const deliver = createLiveEditDeliver({
+      client: fake,
+      to: "u1",
+      isDm: true,
+      enabled: true,
+      minEditIntervalMs: 0,
+      progressDraftRotation: signal.rotation,
+    });
+
+    await deliver({ text: "Working step 1" }, { progress: true, rendered: true });
+    signal.set();
+    await expect(
+      deliver({ text: "Working step 2" }, { progress: true, rendered: true }),
+    ).rejects.toThrow("status=500");
+
+    // Old draft must not be deleted or edited after a failed replacement send.
+    expect(fake.deletes).toHaveLength(0);
+    expect(fake.edits).toHaveLength(0);
+
+    // Next progress update retries creating the new draft, then retires m1.
+    await deliver({ text: "Working step 3" }, { progress: true, rendered: true });
+    expect(fake.sends.map((s) => s.text)).toEqual(["Working step 1", "Working step 3"]);
     expect(fake.deletes).toEqual([{ chatId: "chat-u1", messageId: "m1" }]);
     expect(fake.edits).toHaveLength(0);
-    expect(fake.sends.map((s) => s.text)).toEqual(["Working step 1", "Final answer"]);
-    releaseSleep?.();
+    expect(getLiveEditProgressDraftActive(deliver)).toBe(true);
   });
 
   it("resolves group chatId and rotates channel progress drafts cleanly", async () => {
