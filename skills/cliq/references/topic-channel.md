@@ -1,0 +1,65 @@
+# Single-bot Topic Channel
+
+Use this for a channel dedicated to one bot, where ordinary messages should reach that bot without an explicit @mention. Adding the bot in Cliq is not sufficient: unmentioned channel traffic is dropped until every gate below is open. Keys are matched case-insensitively. `groups."*"` applies only to channels without an explicit entry; do not rely on it when this channel has its own entry.
+
+1. Confirm the bot record has all three `channel_participation` values: `listen_message`, `send_message`, and `auto_follow_thread`. Without them, adding the bot to a channel fails with `bot_permission_denied`.
+2. Confirm the bot has `message_handler`, `mention_handler`, and `participation_handler`. Unmentioned channel messages arrive only through `participation_handler`; `message_handler` is DM-only and `mention_handler` fires only for a real mention. `openclaw cliq doctor` reports whether the handlers match this deployment's webhook URL and secret.
+3. In the channel, choose **⋯ → Bots** and add the bot. A typed `@Name` is not a mention; only the typeahead mention is.
+
+   Scriptable alternative (no UI, live-verified EU): create the channel with `POST /api/v2/channels` (`{"name", "level": "private", "invite_only": true, "user_ids": [...]}`, scope `ZohoCliq.Channels.CREATE`), read `channel_id` and `unique_name` from the response, then add the bot with a user-context token holding `ZohoCliq.Channels.UPDATE`:
+
+```bash
+curl -sS -X POST "https://<api-host>/api/v2/channels/<channel_id>/bots" \
+  -H "Authorization: Zoho-oauthtoken $CLIQ_ACCESS_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"bot_id":"<bot-internal-b-id>"}'
+```
+
+   Expected response: `{"status":"Success",...}`. Use the bot's internal `b-...` ID (not `botId` / unique name) and the channel's `channel_id` (not `unique_name`). Known rejections (EU):
+   - `bot_id` set to the unique name → `400 input_pattern_mismatch`
+   - `bot_ids` array instead of singular `bot_id` → `400 param_missing`
+   - `/api/v2/channelsbyname/{name}/bots` → `404 request_url_invalid`
+
+   A `{"status":"Success"}` response proves only that the REST call succeeded — it does not prove inbound events will arrive.
+4. Read the current policy first and keep it:
+
+```bash
+openclaw config get channels.cliq.groupPolicy
+openclaw config get channels.cliq.groups --json
+```
+
+   - `open` or unset: no `groupPolicy` change is needed.
+   - `allowlist`: the channel is admitted only through its own `groups` entry (next command).
+   - `disabled`: the operator must decide whether to admit channels at all. Do not switch it on to make a test pass.
+
+5. Add the channel entry without replacing existing channel entries or the other keys of this one:
+
+```bash
+openclaw config set channels.cliq.groups.<channel-unique-name> '{"requireMention":false}' --strict-json --merge
+openclaw config validate
+```
+
+   Use the Cliq **channel unique name**, not the display name or channel ID.
+6. Add loop protection. `config set` replaces a list, so read the current value and write the union:
+
+```bash
+openclaw config get channels.cliq.ownSenderIds --json
+openclaw config get channels.cliq.selfSenderIds --json
+openclaw config set channels.cliq.ownSenderIds '["<this-bot-internal-b-id>"]' --strict-json
+openclaw config set channels.cliq.selfSenderIds '["<other-bot-internal-b-id>", "..."]' --strict-json
+```
+
+   `ownSenderIds` holds this bot's internal `b-...` ID. `selfSenderIds` holds the internal IDs of the other workspace bots whose posts must not trigger this bot. Never put other bots in `ownSenderIds`.
+7. Channel config hot-reloads by default. `saved but deferred` means saved: wait for the retry after active work ends. If still pending, run `openclaw plugins reload cliq --wait` after the active turn. Restart only if explicitly required.
+
+Verify with one unmentioned message **posted from a real Cliq client as a human**. Success is one reply from the intended bot.
+
+> **Do not verify with a REST API or MCP message post.** Zoho does not trigger `participation_handler` for API-posted channel messages (including posts sent with a user-context token; matches Zoho community reports). The message appears in the channel, no webhook fires, and the gateway log stays empty even when every gate is configured correctly. Likewise, REST setup responses such as `{"status":"Success"}` from `/api/v2/channels/{channel_id}/bots` prove only that the API call succeeded, not that inbound events arrive. Do not substitute a bot-posted API message unless it is separately proven to trigger handlers (it does not today, and `ownSenderIds`/`selfSenderIds` suppress bot senders anyway).
+
+If nothing arrives from a real Cliq client post, inspect the gateway log:
+
+- No inbound log line at all: bot membership, `channel_participation`, or `participation_handler` is missing.
+- `inbound skipped: not_mentioned`: the webhook arrived, but this channel does not resolve `requireMention: false`.
+- A mention-only test uses the typeahead mention. It proves the mention route, not the unmentioned route.
+
+Keep `allowFrom` explicit when native commands should work without a mention. With explicit non-wildcard IDs, `commands.unmentioned` defaults to `allowlist`; `off` still requires a mention or reply for commands such as `/new`.
