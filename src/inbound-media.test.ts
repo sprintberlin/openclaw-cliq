@@ -27,6 +27,7 @@ import {
   type CliqInboundAttachment,
 } from "./inbound-media.js";
 import {
+  CliqAttachmentTooLargeError,
   DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES,
   resolveCliqInboundMediaMaxBytes,
 } from "./media-limits.js";
@@ -218,8 +219,86 @@ describe("prepareInboundMedia", () => {
     expect(downloadAttachment).not.toHaveBeenCalled();
     expect(downloadAttachmentUrl).toHaveBeenCalledWith(
       "/api/v2/attachments/download?token=opaque",
+      { maxBytes: DEFAULT_CLIQ_INBOUND_MEDIA_MAX_BYTES },
     );
     expect(media[0]?.kind).toBe("audio");
+  });
+
+  it("passes the configured maxBytes to downloadAttachment and maps CliqAttachmentTooLargeError", async () => {
+    const downloadAttachment = vi.fn(async (fileId: string) => {
+      if (fileId === "big-exact") {
+        throw new CliqAttachmentTooLargeError(9 * 1024 * 1024, 8 * 1024 * 1024);
+      }
+      if (fileId === "big-partial") {
+        throw new CliqAttachmentTooLargeError(
+          8.5 * 1024 * 1024,
+          8 * 1024 * 1024,
+          { partial: true },
+        );
+      }
+      return { bytes: new Uint8Array([1, 2, 3]), contentType: "image/png" };
+    });
+    const reported: { kind: string; fileId: string }[] = [];
+    const errors: string[] = [];
+    const { media } = await prepareInboundMedia({
+      attachments: [
+        { fileId: "big-exact", fileName: "exact.bin" },
+        { fileId: "big-partial", fileName: "stream.bin" },
+        { fileId: "ok", fileName: "ok.png" },
+      ],
+      client: { downloadAttachment },
+      maxBytes: 8 * 1024 * 1024,
+      onError: (err, info) => {
+        reported.push(info);
+        errors.push(String(err));
+      },
+    });
+    expect(downloadAttachment).toHaveBeenNthCalledWith(1, "big-exact", {
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(downloadAttachment).toHaveBeenNthCalledWith(2, "big-partial", {
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(downloadAttachment).toHaveBeenNthCalledWith(3, "ok", {
+      maxBytes: 8 * 1024 * 1024,
+    });
+    expect(media).toHaveLength(1);
+    expect(saveMediaBufferMock).toHaveBeenCalledTimes(1);
+    expect(reported).toEqual([
+      { kind: "inbound-media-too-large", fileId: "big-exact" },
+      { kind: "inbound-media-too-large", fileId: "big-partial" },
+    ]);
+    expect(errors[0]).toMatch(/exact\.bin.*9 MB.*exceeds the 8 MB inbound limit.*media\.maxInboundMb/);
+    expect(errors[1]).toMatch(/stream\.bin.*at least 8\.5 MB.*exceeds the 8 MB inbound limit.*media\.maxInboundMb/);
+  });
+
+  it("maps CliqAttachmentTooLargeError from downloadAttachmentUrl to inbound-media-too-large", async () => {
+    const downloadAttachmentUrl = vi.fn(async () => {
+      throw new CliqAttachmentTooLargeError(6 * 1024 * 1024, 5 * 1024 * 1024, {
+        partial: true,
+      });
+    });
+    const reported: { kind: string; fileId: string }[] = [];
+    const errors: string[] = [];
+    const { media } = await prepareInboundMedia({
+      attachments: [
+        { downloadUrl: "/api/v2/attachments/download?token=opaque", fileName: "huge.wav" },
+      ],
+      client: { downloadAttachment: vi.fn(), downloadAttachmentUrl },
+      maxBytes: 5 * 1024 * 1024,
+      onError: (err, info) => {
+        reported.push(info);
+        errors.push(String(err));
+      },
+    });
+    expect(downloadAttachmentUrl).toHaveBeenCalledWith(
+      "/api/v2/attachments/download?token=opaque",
+      { maxBytes: 5 * 1024 * 1024 },
+    );
+    expect(media).toHaveLength(0);
+    expect(saveMediaBufferMock).not.toHaveBeenCalled();
+    expect(reported).toEqual([{ kind: "inbound-media-too-large", fileId: "" }]);
+    expect(errors[0]).toMatch(/huge\.wav.*at least 6 MB.*exceeds the 5 MB inbound limit/);
   });
 
   it("passes the configured cap as the saveMediaBuffer maxBytes argument (issue #318)", async () => {
