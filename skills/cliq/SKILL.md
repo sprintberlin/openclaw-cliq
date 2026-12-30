@@ -115,6 +115,20 @@ For smooth interactive progress across all model tiers, configure streaming prog
 
 *Note:* `session.dmScope: "per-channel-peer"` is required whenever more than one person can DM the bot, ensuring isolated conversation state per user.
 
+## Automatic ack reactions (eyes and hourglass)
+
+The plugin reacts to inbound messages on its own: eyes (`ackReaction`, default `👀`) when a fresh turn starts, hourglass (`ackReactionActiveTurn`, default `⏳`) when the message arrives while another turn is already running on the same conversation. No `message(action=react)` call is needed, and a manual react is no substitute.
+
+If DMs get no reaction, the cause is almost always scope, not the plugin. OpenClaw's global `messages.ackReactionScope` defaults to `group-mentions`, which skips DMs. Fix:
+
+```bash
+openclaw config get messages.ackReactionScope
+openclaw config set channels.cliq.ackReactionScope '"direct"'   # Cliq-only override
+openclaw config validate
+```
+
+No gateway restart needed. Also required: a user-context `refreshToken` with `ZohoCliq.messageactions.CREATE`, and `ackReaction` not set to `""` (empty disables both). Verify with two real messages: the second, sent while the first still runs, must get the hourglass. `openclaw cliq doctor` does not check this. Reactions are add-only: the plugin never removes or rotates them.
+
 ## Single-bot topic channel
 
 Use this for a channel dedicated to one bot, where ordinary messages should reach that bot without an explicit @mention. Adding the bot in Cliq is not sufficient: unmentioned channel traffic is dropped until every gate below is open. Keys are matched case-insensitively. `groups."*"` applies only to channels without an explicit entry; do not rely on it when this channel has its own entry.
