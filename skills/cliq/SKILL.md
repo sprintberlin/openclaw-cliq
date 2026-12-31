@@ -1,6 +1,6 @@
 ---
 name: cliq
-description: Operate, provision, diagnose, and optionally draft redacted reports for the OpenClaw Zoho Cliq channel plugin (@sprintcx/openclaw-cliq), including creating agent channels (create, add bot, no-mention config, avatar).
+description: Operate, provision, diagnose, and optionally draft redacted reports for the OpenClaw Zoho Cliq channel plugin (@sprintcx/openclaw-cliq), including creating agent channels (create, add bot, no-mention config, avatar) and setting the bot profile image.
 metadata: {
   "openclaw": {
     "requires": {
@@ -36,6 +36,7 @@ Load only the file that matches the task: `skills_read({ name: "cliq", relativeP
 | Agent creates a channel for itself (create, add bot, no-mention, avatar) | [references/agent-channel.md](references/agent-channel.md) |
 | Channel dedicated to one bot: all gates, loop protection, verification | [references/topic-channel.md](references/topic-channel.md) |
 | Set a channel avatar via REST v3 | [references/channel-avatar.md](references/channel-avatar.md) |
+| Set or update the bot's own profile image (`PATCH /api/v3/bots/<b-id>`, verify via `photo_id`) | [references/bot-avatar.md](references/bot-avatar.md) |
 
 ## Drafting Reports (Optional)
 

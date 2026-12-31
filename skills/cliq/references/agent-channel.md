@@ -18,4 +18,5 @@ Rules:
 - Never set `groupPolicy` to make a test pass; read it first (step 4 of the topic-channel section).
 - Do not set the avatar before the channel exists; `channel_id` (`P...`) is not `unique_name`.
 - Avatar on create: v3 `POST /api/v3/channels` documents `image_data`, not live-verified. Use the PUT above.
+- This avatar is for the channel. The bot's own profile image is a different call: [Set or Update a Bot Avatar](bot-avatar.md).
 - Report back: unique name, `channel_id`, which steps passed, and that inbound is unverified until a human posted.
