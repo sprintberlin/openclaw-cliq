@@ -77,9 +77,9 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.1",
-    "es-module-lexer": "3.0.3",
+    "es-module-lexer": "3.0.6",
     "openclaw": "2026.8.2",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vitest": "^5.0.3"
   },
   "peerDependencies": {
