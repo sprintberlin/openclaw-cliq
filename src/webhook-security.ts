@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isIP } from "node:net";
 
 /**
  * Webhook security primitives for the Cliq inbound endpoint.
@@ -28,6 +29,8 @@ export const WEBHOOK_SECRET_HEADER = "x-cliq-webhook-secret";
 export const DEFAULT_FAIL_AUTH_MAX = 60;
 /** Default window length for the failed-auth fixed window. */
 export const DEFAULT_FAIL_AUTH_WINDOW_MS = 60_000;
+/** Hard cap on tracked IP buckets so attacker-chosen keys cannot grow memory without bound. */
+export const DEFAULT_FAIL_AUTH_MAX_BUCKETS = 10_000;
 
 /**
  * Constant-time comparison of two secret strings.
@@ -75,20 +78,32 @@ export function verifyWebhookSecret(
 
 /**
  * Best-effort client-IP extraction. Falls back to `"unknown"` when no socket
- * is available (e.g. unit-test mocks). Honors `x-forwarded-for` only when a
- * trusted-looking single hop is present; we deliberately do NOT trust long
- * XFF chains because the gateway already terminates TLS and gives us the
- * direct peer.
+ * is available (e.g. unit-test mocks). `x-forwarded-for` is honored only when
+ * the direct peer is a loopback or private address (a local reverse proxy or
+ * tunnel) and the first hop is a syntactically valid IP address. Anything else
+ * falls back to the direct peer, so an internet client cannot pick its own
+ * limiter key by sending arbitrary forwarded headers.
  */
 export function resolveClientIp(
   req: Pick<IncomingMessage, "headers" | "socket"> & { socket?: { remoteAddress?: string } },
 ): string {
+  const peer = req.socket?.remoteAddress;
   const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff.length > 0) {
+  if (peer && isTrustedProxyPeer(peer) && typeof xff === "string" && xff.length > 0) {
     const first = xff.split(",")[0]?.trim();
-    if (first) return first;
+    if (first && first.length <= 45 && isIP(first) !== 0) return first;
   }
-  return req.socket?.remoteAddress ?? "unknown";
+  return peer ?? "unknown";
+}
+
+function isTrustedProxyPeer(address: string): boolean {
+  const a = address.startsWith("::ffff:") ? address.slice(7) : address;
+  if (a === "::1" || a === "127.0.0.1") return true;
+  if (a.startsWith("127.") || a.startsWith("10.") || a.startsWith("192.168.")) return true;
+  const m = /^172\.(\d{1,3})\./.exec(a);
+  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+  const lower = a.toLowerCase();
+  return lower.startsWith("fc") || lower.startsWith("fd");
 }
 
 export interface FailedAuthRateLimiter {
@@ -110,15 +125,37 @@ export interface FailedAuthRateLimiter {
 export function createFailedAuthRateLimiter(opts: {
   max?: number;
   windowMs?: number;
+  maxBuckets?: number;
 } = {}): FailedAuthRateLimiter {
   const max = opts.max ?? DEFAULT_FAIL_AUTH_MAX;
   const windowMs = opts.windowMs ?? DEFAULT_FAIL_AUTH_WINDOW_MS;
+  const maxBuckets = Math.max(1, opts.maxBuckets ?? DEFAULT_FAIL_AUTH_MAX_BUCKETS);
   const buckets = new Map<string, { count: number; expiresAt: number }>();
+
+  // Drop expired windows; Map preserves insertion order, and every window has
+  // the same length, so expiry order equals insertion order.
+  const prune = (now: number): void => {
+    for (const [key, b] of buckets) {
+      if (b.expiresAt > now) break;
+      buckets.delete(key);
+    }
+  };
 
   const hit = (ip: string): { limited: boolean; retryAfterMs: number } => {
     const now = Date.now();
     let bucket = buckets.get(ip);
-    if (!bucket || bucket.expiresAt <= now) {
+    if (bucket && bucket.expiresAt <= now) {
+      buckets.delete(ip);
+      bucket = undefined;
+    }
+    if (!bucket) {
+      prune(now);
+      // Still full of live windows: evict the oldest so memory stays bounded.
+      while (buckets.size >= maxBuckets) {
+        const oldest = buckets.keys().next().value;
+        if (oldest === undefined) break;
+        buckets.delete(oldest);
+      }
       bucket = { count: 0, expiresAt: now + windowMs };
       buckets.set(ip, bucket);
     }

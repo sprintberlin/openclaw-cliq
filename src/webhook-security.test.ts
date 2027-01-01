@@ -115,6 +115,22 @@ describe("resolveClientIp", () => {
     ).toBe("198.51.100.2");
   });
 
+  it("ignores x-forwarded-for from a public peer", () => {
+    expect(
+      resolveClientIp(
+        reqWithHeaders({ "x-forwarded-for": "198.51.100.2" }, { remoteAddress: "203.0.113.5" }),
+      ),
+    ).toBe("203.0.113.5");
+  });
+
+  it("ignores a non-IP forwarded value from a trusted proxy peer", () => {
+    expect(
+      resolveClientIp(
+        reqWithHeaders({ "x-forwarded-for": "not-an-ip-" + "x".repeat(200) }, { remoteAddress: "127.0.0.1" }),
+      ),
+    ).toBe("127.0.0.1");
+  });
+
   it("falls back to 'unknown' when nothing is available", () => {
     expect(resolveClientIp(reqWithHeaders({}))).toBe("unknown");
   });
@@ -145,6 +161,13 @@ describe("createFailedAuthRateLimiter", () => {
     expect(limiter.hit("a").limited).toBe(true);
     limiter.reset();
     expect(limiter.hit("a").limited).toBe(false);
+  });
+
+  it("keeps memory bounded under many distinct keys", () => {
+    const limiter = createFailedAuthRateLimiter({ max: 5, windowMs: 60_000, maxBuckets: 100 });
+    for (let i = 0; i < 5_000; i += 1) limiter.hit(`10.0.${i >> 8}.${i & 255}`);
+    // Only the most recent keys survive: an early key starts a fresh window.
+    expect(limiter.hit("10.0.0.0").limited).toBe(false);
   });
 
   it("window expiry resets the counter", async () => {

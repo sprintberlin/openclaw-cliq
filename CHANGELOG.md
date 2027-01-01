@@ -11,6 +11,13 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+## [0.8.1] - 2027-01-01
+
+### Fixed
+
+- Bound the failed-auth webhook rate limiter and stop trusting attacker-controlled `x-forwarded-for` values. The limiter now drops expired windows and caps the number of tracked IP buckets, so a flood of distinct keys cannot grow gateway memory without bound. `x-forwarded-for` is honored only when the direct peer is a local proxy or tunnel and the forwarded value is a valid IP address. No new config field or OAuth scope.
+
+
 ## [0.8.0] - 2027-01-01
 
 ### Added
