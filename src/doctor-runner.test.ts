@@ -454,6 +454,52 @@ describe("cliq doctor — stage 1 config and secret resolution", () => {
     const report = await runDefault(cfgWith({ dmPolicy: "allowlist", allowFrom: [] }), createDeps());
     expect(stageOf(report, "config").evidence.join(" ")).toMatch(/allowFrom is empty/);
   });
+
+  it("omits replyContextRecovery and dmScope remediation hints when those settings are already configured (issue #339)", async () => {
+    const report = await runDefault(
+      cfgWith({
+        dmPolicy: "allowlist",
+        allowFrom: [],
+        replyContextRecovery: { enabled: true },
+      }),
+      createDeps(),
+    );
+    const config = stageOf(report, "config");
+    expect(config.status).toBe("warn");
+    expect(config.remediation).toEqual(["Review each warning before production use."]);
+  });
+
+  it("includes only the active dmScope and replyContextRecovery hints in config remediation (issue #339)", async () => {
+    const replyOnly = await runDefault(
+      cfgWith({ replyContextRecovery: undefined }),
+      createDeps(),
+    );
+    expect(stageOf(replyOnly, "config").remediation).toEqual([
+      "Review each warning before production use; set channels.cliq.replyContextRecovery.enabled=true (with a user-context refreshToken) to recover reply/quote context.",
+    ]);
+
+    const dmScopeOnlyCfg = cfgWith({
+      dmPolicy: "open",
+      allowFrom: ["*"],
+      replyContextRecovery: { enabled: true },
+    });
+    (dmScopeOnlyCfg as unknown as { session: { dmScope: string } }).session = { dmScope: "main" };
+    const dmScopeOnly = await runDefault(dmScopeOnlyCfg, createDeps());
+    expect(stageOf(dmScopeOnly, "config").remediation).toEqual([
+      "Review each warning before production use; use session.dmScope=per-channel-peer for multi-user DMs.",
+    ]);
+
+    const bothCfg = cfgWith({
+      dmPolicy: "open",
+      allowFrom: ["*"],
+      replyContextRecovery: undefined,
+    });
+    (bothCfg as unknown as { session: { dmScope: string } }).session = { dmScope: "main" };
+    const both = await runDefault(bothCfg, createDeps());
+    expect(stageOf(both, "config").remediation).toEqual([
+      "Review each warning before production use; use session.dmScope=per-channel-peer for multi-user DMs, and set channels.cliq.replyContextRecovery.enabled=true (with a user-context refreshToken) to recover reply/quote context.",
+    ]);
+  });
 });
 
 describe("cliq doctor — stage 2 runtime", () => {

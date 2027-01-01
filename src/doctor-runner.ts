@@ -604,6 +604,17 @@ function buildConfigStage(
     ...allWarnings,
     ...optimal.evidence,
   ];
+  const dmScopeWarningActive = operationalWarnings.includes(SHARED_DM_SCOPE_WARNING);
+  const warningRemediationHints = [
+    ...(dmScopeWarningActive
+      ? ["use session.dmScope=per-channel-peer for multi-user DMs"]
+      : []),
+    ...(replyRecoveryWarning.length > 0
+      ? [
+          "set channels.cliq.replyContextRecovery.enabled=true (with a user-context refreshToken) to recover reply/quote context",
+        ]
+      : []),
+  ];
   const remediations = [
     ...(secretProblems.length > 0
       ? [
@@ -614,7 +625,9 @@ function buildConfigStage(
       : []),
     ...(allWarnings.length > 0
       ? [
-          "Review each warning before production use; use session.dmScope=per-channel-peer for multi-user DMs, and set channels.cliq.replyContextRecovery.enabled=true (with a user-context refreshToken) to recover reply/quote context.",
+          warningRemediationHints.length > 0
+            ? `Review each warning before production use; ${warningRemediationHints.join(", and ")}.`
+            : "Review each warning before production use.",
         ]
       : []),
     ...optimal.remediation,
