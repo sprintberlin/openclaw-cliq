@@ -27,6 +27,7 @@ export interface CliqProvisionCommandOptions {
   refreshToken?: string;
   dataCenter?: string;
   publicWebhookUrl?: string;
+  createBot?: boolean;
   provisionHandlers?: boolean;
   yes?: boolean;
   preflight?: (params: { url: string; secret?: string }) => Promise<{ ok: boolean; detail: string }>;
@@ -114,9 +115,9 @@ function secretValue(
   return { literal: undefined, fromConfig: false };
 }
 
-function planLine(result: CliqProvisioningRunResult): string[] {
+function planLine(result: CliqProvisioningRunResult, includeHandlers: boolean): string[] {
   return [
-    `Handler plan: ${result.plan.status}.`,
+    `${includeHandlers ? "Handler" : "Bot"} plan: ${result.plan.status}.`,
     ...result.plan.evidence.map((item) => `- ${item}`),
     ...(result.apply?.results.map((item) => `- ${item.type}: ${item.detail}`) ?? []),
   ];
@@ -126,6 +127,8 @@ function serviceFromClient(client: CliqClient) {
   return {
     listBots: (maxItems?: number) => client.listBots(maxItems),
     createBot: (name: string) => client.createBot(name),
+    updateBotChannelParticipation: (botId: string, participation: readonly string[]) =>
+      client.updateBotChannelParticipation(botId, participation),
     readHandlerScript: (type: string, botId?: string) => client.readBotHandlerScript(type, botId),
     createHandler: (type: string, botId: string, script: string) => client.createBotHandler(botId, type, script),
     updateHandler: (type: string, botId: string, script: string) => client.updateBotHandler(botId, type, script),
@@ -191,7 +194,8 @@ export async function runCliqProvisionCommand(
   generated = applyCliqPublicWebhookUrl(generated, publicWebhookUrl);
   const account = resolveCliqConfig(generated, options.accountId ?? null);
   let provisioning: CliqProvisioningRunResult | undefined;
-  if (options.provisionHandlers) {
+  const shouldProvisionRemote = Boolean(options.provisionHandlers || options.createBot);
+  if (shouldProvisionRemote) {
     const client = deps.resolveClient(account);
     if (typeof client.prefetchAccessToken === "function") {
       try {
@@ -210,16 +214,25 @@ export async function runCliqProvisionCommand(
       publicWebhookUrl,
       dryRun: !options.yes,
       confirmed: options.yes === true,
+      provisionHandlers: options.provisionHandlers === true,
       service: serviceFromClient(client),
     });
   }
 
+  const botLine = provisioning
+    ? provisioning.createdBot
+      ? "- bot: created"
+      : "- bot: checked"
+    : "- bot: not requested";
   const plan = [
     "Cliq non-interactive provisioning plan:",
     `- config: ${clientId ? "clientId set" : "clientId missing"}; clientSecret set; botId ${botId}; webhookSecret set`,
     `- data center: ${dc.id}`,
     `- public webhook: ${publicWebhookUrl ?? "not configured"}`,
-    ...(provisioning ? planLine(provisioning) : ["- handlers: not requested"]),
+    botLine,
+    ...(provisioning
+      ? planLine(provisioning, options.provisionHandlers === true)
+      : ["- handlers: not requested"]),
   ];
   for (const line of plan) deps.writeLine(line);
 
@@ -266,5 +279,5 @@ export async function runCliqProvisionCommand(
     if (!result.ok) return 1;
   }
   deps.writeLine("Restart the OpenClaw gateway so it loads the generated Cliq config.");
-  return provisioning?.apply && !provisioning.apply.ok ? 1 : 0;
+  return provisioning && (provisioning.plan.status === "blocked" || (provisioning.apply && !provisioning.apply.ok)) ? 1 : 0;
 }

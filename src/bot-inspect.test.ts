@@ -418,7 +418,28 @@ describe("inspectCliqBot — absent bot and handler conflicts", () => {
       }),
     });
     expect(result.exists).toEqual({ state: "known", value: false });
-    expect(toCliqDoctorBotInspection(result).status).toBe("fail");
+    const doctor = toCliqDoctorBotInspection(result);
+    expect(doctor.status).toBe("fail");
+    const remediation = doctor.remediation?.join(" ") ?? "";
+    expect(remediation).toContain("openclaw cliq provision --create-bot --handlers --yes");
+    expect(remediation).toContain("POST /api/v3/bots");
+    expect(remediation).toContain("channel_participation");
+    expect(remediation).toMatch(/do not send `type`/);
+  });
+
+  it("includes channel participation in doctor bot inspection evidence", async () => {
+    const result = await inspectCliqBot({
+      account: account(),
+      publicWebhookUrl: "https://cliq.example.com/cliq/webhook",
+      reader: reader({
+        getBot: vi.fn(async () =>
+          botRecord({ channel_participation: ["listen_message", "send_message", "auto_follow_thread"] }),
+        ),
+      }),
+    });
+    expect(describeCliqBotInspection(result)).toContain(
+      "channel participation: listen_message, send_message, auto_follow_thread",
+    );
   });
 
   it("fails when a matching handler still omits eventId (issue #204)", async () => {

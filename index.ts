@@ -246,7 +246,7 @@ export default defineChannelPluginEntry({
         cliq
           .command("provision")
           .description(
-            "Provision the Cliq config and bot handlers without prompts; inspects and prints a redacted plan unless --yes is given",
+            "Provision the Cliq config, bot, and handlers without prompts; inspects and prints a redacted plan unless --yes is given",
           )
           .option("--account <accountId>", "Cliq account id (defaults to the single-account config)")
           .option("--client-id <clientId>", `OAuth client id (or $${"CLIQ_CLIENT_ID"})`)
@@ -254,7 +254,8 @@ export default defineChannelPluginEntry({
           .option("--bot-name <botName>", "Bot display name used for @mention stripping")
           .option("--data-center <id>", "Zoho data center id (defaults to the configured or EU default)")
           .option("--public-webhook-url <url>", "Public HTTPS webhook URL Zoho posts to")
-          .option("--handlers", "Also inspect and provision the Message and Mention handlers")
+          .option("--create-bot", "Create the bot (POST /api/v3/bots) and set channel_participation if it does not exist yet")
+          .option("--handlers", "Also inspect and provision the Message, Mention, and Participation handlers (creates an absent bot too)")
           .option("--yes", "Apply the plan; without it the command stays read-only and exits non-zero")
           .action(async (opts: {
             account?: string;
@@ -263,6 +264,7 @@ export default defineChannelPluginEntry({
             botName?: string;
             dataCenter?: string;
             publicWebhookUrl?: string;
+            createBot?: boolean;
             handlers?: boolean;
             yes?: boolean;
           }) => {
@@ -275,6 +277,7 @@ export default defineChannelPluginEntry({
               botName: opts.botName,
               dataCenter: opts.dataCenter,
               publicWebhookUrl: opts.publicWebhookUrl,
+              createBot: opts.createBot,
               provisionHandlers: opts.handlers,
               yes: opts.yes,
             });

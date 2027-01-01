@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { runCliqProvisionCommand, type CliqProvisionCommandDeps } from "./provision-command.js";
+import type { CliqProvisioningRunResult } from "./setup-provisioning.js";
 
 function runDeps() {
   const lines: string[] = [];
   const errors: string[] = [];
-  const provision = vi.fn(async () => ({
+  const provision = vi.fn<CliqProvisionCommandDeps["provision"]>(async (): Promise<CliqProvisioningRunResult> => ({
     createdBot: false,
-    plan: { status: "changes_required" as const, configuredUniqueName: "aura", items: [], evidence: ["would create bot"] },
+    plan: { status: "changes_required", configuredUniqueName: "aura", items: [], evidence: ["would create bot"] },
   }));
   const mutateConfigFile = vi.fn(async () => {});
   const deps: CliqProvisionCommandDeps = {
@@ -391,6 +392,69 @@ describe("cliq provision command (issue #246)", () => {
       );
       expect(code).toBe(1);
       expect(errors.join("\n")).toMatch(/no config changes were persisted/i);
+    });
+  });
+
+  it("supports --create-bot without --handlers or --public-webhook-url (issue #447)", async () => {
+    await withEnv({ CLIQ_CLIENT_ID: "cid", CLIQ_CLIENT_SECRET: "client-secret", CLIQ_WEBHOOK_SECRET: "webhook-secret" }, async () => {
+      const { deps, lines, provision, mutateConfigFile } = runDeps();
+      provision.mockResolvedValueOnce({
+        createdBot: true,
+        plan: {
+          status: "in_sync" as const,
+          configuredUniqueName: "aura",
+          items: [],
+          evidence: ['bot "aura" created (b-1)', "channel_participation set (listen_message, send_message, auto_follow_thread)"],
+        },
+        apply: { ok: true, applied: true, results: [] },
+      });
+      const code = await runCliqProvisionCommand(
+        { cfg: { channels: { cliq: {} } } as never, botId: "aura", botName: "Aura", createBot: true, yes: true },
+        deps,
+      );
+      expect(code).toBe(0);
+      expect(provision).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dryRun: false,
+          confirmed: true,
+          provisionHandlers: false,
+          service: expect.objectContaining({
+            createBot: expect.any(Function),
+            updateBotChannelParticipation: expect.any(Function),
+          }),
+        }),
+      );
+      expect(mutateConfigFile).toHaveBeenCalledOnce();
+      expect(lines.join("\n")).toContain("- bot: created");
+      expect(lines.join("\n")).toContain("Bot plan: in_sync.");
+    });
+  });
+
+  it("exits non-zero when provisioning returns plan.status='blocked' even without apply (issue #447)", async () => {
+    await withEnv({ CLIQ_CLIENT_ID: "cid", CLIQ_CLIENT_SECRET: "client-secret", CLIQ_WEBHOOK_SECRET: "webhook-secret" }, async () => {
+      const { deps, lines, provision } = runDeps();
+      provision.mockResolvedValueOnce({
+        createdBot: false,
+        plan: {
+          status: "blocked" as const,
+          configuredUniqueName: "aura",
+          items: [],
+          evidence: ["the bot could not be created (Zoho reported missing_scope)"],
+        },
+      });
+      const code = await runCliqProvisionCommand(
+        {
+          cfg: { channels: { cliq: {} } } as never,
+          botId: "aura",
+          createBot: true,
+          provisionHandlers: true,
+          publicWebhookUrl: "https://x.example.com/cliq/webhook",
+          yes: true,
+        },
+        deps,
+      );
+      expect(code).toBe(1);
+      expect(lines.join("\n")).toContain("Handler plan: blocked.");
     });
   });
 });

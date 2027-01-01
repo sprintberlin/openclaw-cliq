@@ -23,6 +23,8 @@ function serviceFromClient(client: CliqClient) {
   return {
     listBots: (maxItems?: number) => client.listBots(maxItems),
     createBot: (name: string) => client.createBot(name),
+    updateBotChannelParticipation: (botId: string, participation: readonly string[]) =>
+      client.updateBotChannelParticipation(botId, participation),
     readHandlerScript: (type: string, botId?: string) =>
       client.readBotHandlerScript(type, botId),
     createHandler: (type: string, botId: string, script: string) =>

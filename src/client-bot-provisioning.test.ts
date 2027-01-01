@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { CliqClient } from "./client.js";
+import { CLIQ_DEFAULT_CHANNEL_PARTICIPATION, CliqClient } from "./client.js";
 
 interface CapturedRequest {
   url: URL;
@@ -67,7 +67,39 @@ describe("CliqClient bot/handler provisioning API", () => {
     expect(typeof body.description).toBe("string");
     expect((body.description as string).trim().length).toBeGreaterThan(0);
     expect(body).not.toHaveProperty("unique_name");
+    expect(body).not.toHaveProperty("type");
     expect(mock.requests[0].body).not.toContain("unique_name");
+  });
+
+  it("patches channel_participation on the internal bot id", async () => {
+    const mock = installFetch(() => new Response("{}", { status: 200 }));
+    const client = new CliqClient("id", "secret", "franzi");
+    try {
+      expect(await client.updateBotChannelParticipation("b-1")).toEqual({ ok: true });
+    } finally {
+      mock.restore();
+    }
+    expect(mock.requests[0].url.pathname).toBe("/api/v3/bots/b-1");
+    expect(mock.requests[0].method).toBe("PATCH");
+    expect(JSON.parse(mock.requests[0].body!)).toEqual({
+      channel_participation: [...CLIQ_DEFAULT_CHANNEL_PARTICIPATION],
+    });
+  });
+
+  it("returns error code when channel_participation PATCH fails", async () => {
+    const mock = installFetch(() => new Response(JSON.stringify({
+      code: "extra_key_found",
+      message: "raw detail",
+    }), { status: 400 }));
+    const client = new CliqClient("id", "secret", "franzi");
+    let result;
+    try {
+      result = await client.updateBotChannelParticipation("b-1");
+    } finally {
+      mock.restore();
+    }
+    expect(result).toEqual({ ok: false, code: "extra_key_found", status: 400 });
+    expect(JSON.stringify(result)).not.toContain("raw detail");
   });
 
   it("creates a handler through the collection route with type and script", async () => {

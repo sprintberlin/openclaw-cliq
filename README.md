@@ -381,7 +381,22 @@ user-context refresh token.
 
 ### 4. OpenClaw Configuration
 
-Add the `cliq` channel to your `openclaw.json` (or via `openclaw setup` / the setup wizard's `applyAccountConfig` step). The required fields are `clientId`, `clientSecret`, `botId`, and `webhookSecret`; `botName` and `allowFrom` are recommended.
+Add the `cliq` channel to your `openclaw.json` (or via `openclaw setup` / `openclaw cliq provision`). The required fields are `clientId`, `clientSecret`, and `botId`; `webhookSecret` is required for inbound delivery, and `botName` and `allowFrom` are recommended.
+
+> **First-time CLI write: set the whole `channels.cliq` block in one command.** Because `clientId`, `clientSecret`, and `botId` are required together by schema validation, `openclaw config set channels.cliq.<key>` one key at a time fails on a fresh host until all three exist. Prefer `openclaw cliq provision` (which writes the full block atomically and stores secrets as env-backed SecretRefs), or write the block in one shot with `--strict-json`:
+>
+> ```bash
+> openclaw config set channels.cliq '{
+>   "clientId": "<OAuth client id>",
+>   "clientSecret": { "source": "env", "provider": "default", "id": "CLIQ_CLIENT_SECRET" },
+>   "botId": "<bot-unique-name>",
+>   "botName": "<Bot Display Name>",
+>   "webhookSecret": { "source": "env", "provider": "default", "id": "CLIQ_WEBHOOK_SECRET" },
+>   "refreshToken": { "source": "env", "provider": "default", "id": "CLIQ_REFRESH_TOKEN" }
+> }' --strict-json
+> ```
+>
+> `clientId` and `botId` are plain strings — passing a SecretRef object for `clientId` fails validation with `must be string`. Only `clientSecret`, `webhookSecret`, and `refreshToken` accept SecretRefs.
 
 ```jsonc
 {
@@ -464,7 +479,7 @@ The default account is configured directly under `channels.cliq`, as shown above
 
 #### Secret representation (`clientSecret`, `webhookSecret`, `refreshToken`)
 
-The three sensitive fields accept **three interchangeable representations**, at the channel root and inside `channels.cliq.accounts.<id>`. All three are accepted identically on every supported OpenClaw version (`2026.8.2` and later) — there is no version-gated fallback:
+Only these three sensitive fields accept **three interchangeable representations**, at the channel root and inside `channels.cliq.accounts.<id>`. **`clientId`** (and `botId`) are plain-string identifiers, **not** SecretRefs — passing a `{ source, provider, id }` object for `clientId` is rejected by schema validation (`must be string`). All three secret representations are accepted identically on every supported OpenClaw version (`2026.8.2` and later) — there is no version-gated fallback:
 
 ```jsonc
 {
@@ -504,7 +519,7 @@ For multiple gateway deployments, see [Running multiple agents](https://github.c
 Every field except the required ones has a sensible default; `groups` / `thinking` / `pairing` are nested objects (see their descriptions).
 
 - **`enabled`** *(optional)* — Channel-level on/off switch, matching the shape of bundled channels (`channels.telegram.enabled`). Omitted or `true` keeps the channel running; `false` keeps the credentials in place but stops the account from starting. Named accounts under `channels.cliq.accounts.<id>` can override this with their own `enabled`. This is **not** the same key as `plugins.entries.cliq.enabled`: that OpenClaw-owned switch unloads the plugin entirely, so a `channels.cliq.enabled: true` cannot re-enable a plugin that was turned off there. The setup wizard writes `channels.cliq.enabled: true`.
-- **`clientId`** *(required)* — OAuth client id from the Zoho API Console.
+- **`clientId`** *(required, plain string)* — OAuth client id from the Zoho API Console. Plain string only — not a SecretRef (passing a SecretRef object fails validation with `must be string`).
 - **`clientSecret`** *(required)* — OAuth client secret (sensitive).
 - **`botId`** *(required)* — Bot **Unique Name** (the path segment in the bot message API), not Zoho's internal `b-...` bot ID. Bot and handler provisioning CRUD requires that separate internal ID after resolving the unique name; see the [verified provisioning API contract](https://github.com/sprintberlin/openclaw-cliq/blob/main/docs/setup/provisioning-api-contract.md).
 - **`botName`** *(recommended)* — Bot display name. Used to strip the `@botName` mention from the text the agent sees.
@@ -1264,12 +1279,16 @@ Rerunning setup keeps existing credentials and custom handlers unless a change i
 
 The wizard needs a TTY. For SSH and agent-driven installs three commands cover the same ground without prompts.
 
-`openclaw cliq provision` assembles the config and, with `--handlers`, inspects and provisions the Message and Mention handlers. Secrets are never accepted as argv flags where `ps` and shell history would capture them. Resolution order per secret field: a SecretRef or `$ENV` shorthand already present in `channels.cliq` (resolved like the gateway does; its stored representation is kept on `--yes`, including a custom env id), then the `CLIQ_CLIENT_SECRET` / `CLIQ_WEBHOOK_SECRET` / `CLIQ_REFRESH_TOKEN` environment variables, then a plaintext value in config. A freshly supplied `CLIQ_*` value is persisted as the canonical env-backed SecretRef. The client id is read from `--client-id`, `$CLIQ_CLIENT_ID`, or config. Without `--yes` the command stays read-only: it prints the redacted plan and exits non-zero, so automation cannot mistake a dry run for an apply. Missing inputs are reported in one aggregated error rather than one at a time.
+`openclaw cliq provision` assembles the config atomically and can create the bot and provision its handlers. Secrets are never accepted as argv flags where `ps` and shell history would capture them. Resolution order per secret field (`clientSecret`, `webhookSecret`, `refreshToken`): a SecretRef or `$ENV` shorthand already present in `channels.cliq` (resolved like the gateway does; its stored representation is kept on `--yes`, including a custom env id), then the `CLIQ_CLIENT_SECRET` / `CLIQ_WEBHOOK_SECRET` / `CLIQ_REFRESH_TOKEN` environment variables, then a plaintext value in config. A freshly supplied `CLIQ_*` value is persisted as the canonical env-backed SecretRef. The client id is a **plain string** (never a SecretRef) read from `--client-id`, `$CLIQ_CLIENT_ID`, or config.
+
+- `--create-bot` creates an absent bot (`POST /api/v3/bots` with `name`, `description`, and `scope: "organization"` — `type` is rejected as an extra key) and then sets `channel_participation` (`listen_message`, `send_message`, `auto_follow_thread`) via `PATCH /api/v3/bots/<b-id>`. It works on its own (without `--public-webhook-url`) or combined with `--handlers`.
+- `--handlers` inspects and provisions the Message, Mention, and Participation handlers, and also creates an absent bot (with the same `channel_participation` `PATCH`) before planning handlers.
+- Without `--yes` the command stays read-only: it prints the redacted plan and exits non-zero, so automation cannot mistake a dry run for an apply. A blocked provisioning plan (such as a failed bot create, a derived `unique_name` mismatch, or a failed `channel_participation` `PATCH`) also exits non-zero. Missing inputs are reported in one aggregated error rather than one at a time.
 
 ```bash
 export CLIQ_CLIENT_ID=... CLIQ_CLIENT_SECRET=... CLIQ_WEBHOOK_SECRET=...
-openclaw cliq provision --bot-id aura --public-webhook-url https://host.example.com/cliq/webhook --handlers
-openclaw cliq provision --bot-id aura --public-webhook-url https://host.example.com/cliq/webhook --handlers --yes
+openclaw cliq provision --bot-id aura --bot-name Aura --create-bot --public-webhook-url https://host.example.com/cliq/webhook --handlers
+openclaw cliq provision --bot-id aura --bot-name Aura --create-bot --public-webhook-url https://host.example.com/cliq/webhook --handlers --yes
 ```
 
 `openclaw cliq print-handlers` renders the canonical Deluge scripts for the manual console-paste path from the same builder the provisioning flow uses, so a pasted handler cannot drift from an API-provisioned one. Without `--webhook-secret` it emits the `<webhookSecret>` placeholder; it never falls back to the configured secret, because reading a credential merely to print it would put it into terminal scrollback by surprise.
