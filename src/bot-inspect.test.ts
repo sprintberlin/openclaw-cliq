@@ -306,6 +306,105 @@ describe("inspectCliqBot — wrong scope", () => {
     const doctor = toCliqDoctorBotInspection(result);
     expect(doctor.status).toBe("warn");
     expect(doctor.evidence.join(" ")).toMatch(/team/);
+    expect(doctor.remediation?.join(" ") ?? "").not.toMatch(/Grant and re-consent ZohoCliq\.Bots\.READ/);
+  });
+});
+
+describe("toCliqDoctorBotInspection — visibility remediation (issue #443)", () => {
+  const url = "https://cliq.example.com/cliq/webhook";
+
+  it.each([
+    { scope: "team" as const, extra: { team_ids: ["t-1"] } },
+    { scope: "personal" as const, extra: {} },
+  ])("gives visibility remediation for scope $scope without Bots.READ re-consent text", async ({ scope, extra }) => {
+    const result = await inspectCliqBot({
+      account: account({ replyContextRecovery: { enabled: true }, refreshToken: "refresh-token-value" }),
+      publicWebhookUrl: url,
+      reader: reader({
+        getBot: vi.fn(async () => botRecord({ scope, ...extra })),
+      }),
+    });
+    expect(result.visibility).toEqual({ state: "known", value: scope });
+    const doctor = toCliqDoctorBotInspection(result);
+    expect(doctor.status).toBe("warn");
+    expect(doctor.remediation).toHaveLength(1);
+    const remediation = doctor.remediation?.join(" ") ?? "";
+    expect(remediation).toContain(`"${scope}"`);
+    expect(remediation).toMatch(/Bots & Tools/);
+    expect(remediation).toMatch(/organization/);
+    expect(remediation).toMatch(/openclaw cliq doctor/);
+    expect(remediation).not.toMatch(/Grant and re-consent ZohoCliq\.Bots\.READ/);
+    expect(remediation).not.toMatch(/replyContextRecovery/);
+  });
+
+  it("reports both visibility and reply-context remediations when both warn without re-consent text", async () => {
+    const result = await inspectCliqBot({
+      account: account(),
+      publicWebhookUrl: url,
+      reader: reader({
+        getBot: vi.fn(async () => botRecord({ scope: "personal" })),
+      }),
+    });
+    const doctor = toCliqDoctorBotInspection(result);
+    expect(doctor.status).toBe("warn");
+    expect(doctor.remediation).toHaveLength(2);
+    const remediation = doctor.remediation?.join(" ") ?? "";
+    expect(remediation).toMatch(/Bots & Tools/);
+    expect(remediation).toMatch(/replyContextRecovery/);
+    expect(remediation).not.toMatch(/Grant and re-consent ZohoCliq\.Bots\.READ/);
+  });
+
+  it("reports both provisioning and visibility remediations for a new personal-scope bot", async () => {
+    const result = await inspectCliqBot({
+      account: account(),
+      publicWebhookUrl: url,
+      reader: reader({
+        getBot: vi.fn(async () => botRecord({ scope: "personal", handlers: [] })),
+        readHandlerScript: vi.fn(async () => ({
+          error: "Zoho answered HTTP 400",
+          errorCode: "execution_handler_not_found",
+          errorStatus: 400,
+        })),
+      }),
+    });
+    const doctor = toCliqDoctorBotInspection(result);
+    expect(doctor.status).toBe("warn");
+    expect(doctor.remediation).toHaveLength(2);
+    const remediation = doctor.remediation?.join(" ") ?? "";
+    expect(remediation).toMatch(/provision/i);
+    expect(remediation).toMatch(/Bots & Tools/);
+    expect(remediation).not.toMatch(/Grant and re-consent ZohoCliq\.Bots\.READ/);
+  });
+
+  it("keeps the consent/subscriber-permission remediation alongside visibility when a facet is unknown", async () => {
+    const result = await inspectCliqBot({
+      account: account(),
+      publicWebhookUrl: url,
+      reader: reader({
+        getBot: vi.fn(async () => botRecord({ scope: "personal" })),
+        listSubscribers: vi.fn(async () => ({ kind: "forbidden" as const, detail: "HTTP 403" })),
+      }),
+    });
+    const doctor = toCliqDoctorBotInspection(result);
+    expect(doctor.status).toBe("warn");
+    expect(doctor.remediation).toHaveLength(2);
+    const remediation = doctor.remediation?.join(" ") ?? "";
+    expect(remediation).toMatch(/Grant and re-consent ZohoCliq\.Bots\.READ/);
+    expect(remediation).toMatch(/Bots & Tools/);
+  });
+
+  it("does not emit Bots.READ re-consent text when only handlerContentShapes is unknown", async () => {
+    const result = await inspectCliqBot({
+      account: account({ replyContextRecovery: { enabled: true }, refreshToken: "refresh-token-value" }),
+      publicWebhookUrl: url,
+      reader: reader(),
+    });
+    const doctor = toCliqDoctorBotInspection({
+      ...result,
+      handlerContentShapes: { status: "unknown", detail: "synthetic unknown content shapes" },
+    });
+    expect(doctor.status).toBe("warn");
+    expect(doctor.remediation?.join(" ") ?? "").not.toMatch(/Grant and re-consent ZohoCliq\.Bots\.READ/);
   });
 });
 
