@@ -11,6 +11,8 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Added
 
 - Add `openclaw cliq provision --create-bot` and automatic `channel_participation` patching after bot creation ([#447](https://github.com/sprintberlin/openclaw-cliq/issues/447)). `CliqClient.updateBotChannelParticipation` sends `PATCH /api/v3/bots/<b-id>` with `["listen_message", "send_message", "auto_follow_thread"]` (`ZohoCliq.Bots.UPDATE`), and `provisionCliqBotAndHandlers` applies it right after `POST /api/v3/bots` (for `--create-bot`, `--handlers`, and `openclaw setup`), surfacing any `PATCH` failure in the plan evidence with a non-zero exit code. `--create-bot` also works without `--handlers` (and without `--public-webhook-url`). `openclaw cliq doctor` now prints `channel participation` in bot inspection evidence and points absent bots at `openclaw cliq provision --create-bot --handlers --yes` and the manual `POST` + `PATCH` contract. No new config field or OAuth scope.
@@ -1794,7 +1796,8 @@ publish workflow extracts the matching section as the release notes (see
   lookup, plugin doctor, interactive setup wizard, SecretRef-backed credentials,
   security audit collector, session binding, multi-account, lifecycle hooks.
 
-[Unreleased]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.6.1...v0.7.0
 [0.6.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sprintberlin/openclaw-cliq/compare/v0.4.0...v0.5.0
