@@ -5,7 +5,11 @@ import {
   type CliqProvisioningPlan,
 } from "./bot-provisioning.js";
 import type { CliqBotIdLister } from "./bot-id.js";
-import { isCliqBotReadFailure, type CliqBotRecord } from "./client.js";
+import {
+  CLIQ_DEFAULT_CHANNEL_PARTICIPATION,
+  isCliqBotReadFailure,
+  type CliqBotRecord,
+} from "./client.js";
 import {
   getCapabilityById,
   type CliqScopeSetEvaluation,
@@ -30,6 +34,10 @@ export interface CliqBotProvisioningService {
   createBot(
     name: string,
   ): Promise<{ ok: true; bot: CliqBotRecord } | { ok: false; code: string; status?: number }>;
+  updateBotChannelParticipation?(
+    botId: string,
+    participation: readonly string[],
+  ): Promise<{ ok: boolean; code?: string; status?: number }>;
   readHandlerScript(
     handlerType: string,
     botId?: string,
@@ -95,6 +103,8 @@ export async function provisionCliqBotAndHandlers(params: {
   publicWebhookUrl?: string;
   dryRun: boolean;
   confirmed: boolean;
+  /** Provision Message, Mention, and Participation handlers (default true). */
+  provisionHandlers?: boolean;
   /** Include the optional Welcome handler (only when the greeting is opted in). */
   includeWelcome?: boolean;
   /**
@@ -110,8 +120,11 @@ export async function provisionCliqBotAndHandlers(params: {
 }): Promise<CliqProvisioningRunResult> {
   const uniqueName = params.account.botId.trim();
   const mayMutate = !params.dryRun && params.confirmed;
+  const provisionHandlers = params.provisionHandlers !== false;
   let createdBot = false;
   let createdBotId: string | undefined;
+  let channelParticipationFailed = false;
+  const botNotes: string[] = [];
 
   const blockedPlan = (evidence: string[]): CliqProvisioningRunResult => ({
     createdBot: false,
@@ -127,7 +140,7 @@ export async function provisionCliqBotAndHandlers(params: {
   // Handler provisioning writes Zoho-held code, so a known-missing
   // Bots.UPDATE consent must block before anything is planned rather than
   // surfacing later as a raw oauthtoken_scope_invalid.
-  if (mayMutate && params.capabilities) {
+  if (mayMutate && params.capabilities && provisionHandlers) {
     const botUpdate = getCapabilityById("bot_update")!;
     if (!params.capabilities.granted.includes(botUpdate.scope)) {
       return blockedPlan([botUpdate.missingHint]);
@@ -146,6 +159,17 @@ export async function provisionCliqBotAndHandlers(params: {
       // 401 from Zoho.
       return blockedPlan([getCapabilityById("bot_create")!.missingHint]);
     }
+    if (
+      mayMutate &&
+      params.capabilities &&
+      !provisionHandlers &&
+      params.service.updateBotChannelParticipation
+    ) {
+      const botUpdate = getCapabilityById("bot_update")!;
+      if (!params.capabilities.granted.includes(botUpdate.scope)) {
+        return blockedPlan([botUpdate.missingHint]);
+      }
+    }
     if (!mayMutate) {
       // Report the intent without touching Zoho. The handler planner would
       // only be able to say "the bot could not be resolved", which hides the
@@ -157,7 +181,7 @@ export async function provisionCliqBotAndHandlers(params: {
           configuredUniqueName: uniqueName,
           items: [],
           evidence: [
-            `no bot with unique name "${uniqueName}" exists yet; it would be created before its handlers are provisioned`,
+            `no bot with unique name "${uniqueName}" exists yet; it would be created (POST /api/v3/bots with scope "organization", then PATCH channel_participation)${provisionHandlers ? " before its handlers are provisioned" : ""}`,
           ],
         },
         apply: params.dryRun
@@ -177,6 +201,7 @@ export async function provisionCliqBotAndHandlers(params: {
           items: [],
           evidence: [`the bot could not be created (Zoho reported ${created.code})`],
         },
+        apply: { ok: false, applied: false, results: [] },
       };
     }
     const derived = created.bot.unique_name?.trim().toLowerCase() ?? "";
@@ -194,10 +219,51 @@ export async function provisionCliqBotAndHandlers(params: {
             `Zoho derived the unique name "${derived}" from the bot display name, which does not match the configured "${uniqueName}"; update channels.cliq.botId before provisioning handlers`,
           ],
         },
+        apply: { ok: false, applied: false, results: [] },
       };
     }
     createdBot = true;
     createdBotId = created.bot.id;
+    botNotes.push(`bot "${uniqueName}" created (${createdBotId ?? "id unavailable"})`);
+    if (createdBotId && params.service.updateBotChannelParticipation) {
+      let patched: { ok: boolean; code?: string; status?: number };
+      try {
+        patched = await params.service.updateBotChannelParticipation(
+          createdBotId,
+          CLIQ_DEFAULT_CHANNEL_PARTICIPATION,
+        );
+      } catch {
+        patched = { ok: false, code: "unexpected_error" };
+      }
+      if (patched.ok) {
+        botNotes.push(
+          `channel_participation set (${CLIQ_DEFAULT_CHANNEL_PARTICIPATION.join(", ")})`,
+        );
+      } else {
+        channelParticipationFailed = true;
+        botNotes.push(
+          `channel_participation could not be set on bot ${createdBotId} (Zoho reported ${patched.code ?? "error"}); set ${CLIQ_DEFAULT_CHANNEL_PARTICIPATION.join(", ")} via PATCH /api/v3/bots/${createdBotId} before adding the bot to channels`,
+        );
+      }
+    }
+  }
+
+  if (!provisionHandlers) {
+    return {
+      createdBot,
+      plan: {
+        status: channelParticipationFailed ? "blocked" : "in_sync",
+        botId: createdBotId,
+        configuredUniqueName: uniqueName,
+        items: [],
+        evidence: createdBot
+          ? botNotes
+          : [`bot "${uniqueName}" already exists; handlers not requested`],
+      },
+      apply: params.dryRun
+        ? undefined
+        : { ok: !channelParticipationFailed, applied: createdBot, results: [] },
+    };
   }
 
   const listBots: CliqBotIdLister = createdBotId
@@ -221,6 +287,9 @@ export async function provisionCliqBotAndHandlers(params: {
       readHandlerScript: params.service.readHandlerScript,
     },
   });
+  if (botNotes.length > 0) {
+    plan.evidence.unshift(...botNotes);
+  }
   if (params.dryRun) return { plan, createdBot };
 
   const apply = await applyCliqHandlerProvisioning({
@@ -234,5 +303,9 @@ export async function provisionCliqBotAndHandlers(params: {
       readHandlerScript: params.service.readHandlerScript,
     },
   });
-  return { plan, apply, createdBot };
+  return {
+    plan,
+    apply: channelParticipationFailed ? { ...apply, ok: false } : apply,
+    createdBot,
+  };
 }

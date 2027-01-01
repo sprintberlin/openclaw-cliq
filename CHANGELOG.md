@@ -11,7 +11,15 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+### Added
+
+- Add `openclaw cliq provision --create-bot` and automatic `channel_participation` patching after bot creation ([#447](https://github.com/sprintberlin/openclaw-cliq/issues/447)). `CliqClient.updateBotChannelParticipation` sends `PATCH /api/v3/bots/<b-id>` with `["listen_message", "send_message", "auto_follow_thread"]` (`ZohoCliq.Bots.UPDATE`), and `provisionCliqBotAndHandlers` applies it right after `POST /api/v3/bots` (for `--create-bot`, `--handlers`, and `openclaw setup`), surfacing any `PATCH` failure in the plan evidence with a non-zero exit code. `--create-bot` also works without `--handlers` (and without `--public-webhook-url`). `openclaw cliq doctor` now prints `channel participation` in bot inspection evidence and points absent bots at `openclaw cliq provision --create-bot --handlers --yes` and the manual `POST` + `PATCH` contract. No new config field or OAuth scope.
+
 ### Fixed
+
+- Return exit code `1` from `openclaw cliq provision` when provisioning returns `plan.status: "blocked"` (such as a failed bot create or derived `unique_name` mismatch), and include `apply: { ok: false, applied: false, results: [] }` on those blocked results instead of exiting `0` ([#447](https://github.com/sprintberlin/openclaw-cliq/issues/447)).
+
+- Document first-time setup gotchas across `README.md`, `skills/cliq/references/setup-and-provisioning.md`, `skills/cliq/references/bot-avatar.md`, and `docs/setup/provisioning-api-contract.md` ([#447](https://github.com/sprintberlin/openclaw-cliq/issues/447)): per-key `openclaw config set channels.cliq.<key>` fails on a fresh host because `clientId`, `clientSecret`, and `botId` are required together (use `openclaw cliq provision` or one-shot `openclaw config set channels.cliq '<json>' --strict-json`); `clientId` and `botId` are plain strings, not SecretRefs (only `clientSecret`, `webhookSecret`, and `refreshToken` accept SecretRefs); `POST /api/v3/bots` rejects `type` as `extra_key_found`; and `PATCH /api/v3/bots/<b-id>` bot avatar payloads over 3,000,000 characters fail with `input_maxlength_reached` (1024 px PNG can exceed the cap; 512 px works). No new config field or OAuth scope.
 
 - Stop `openclaw cliq doctor` from showing the misleading `Grant and re-consent ZohoCliq.Bots.READ` remediation when a readable bot has narrower visibility (`personal` or `team`) ([#443](https://github.com/sprintberlin/openclaw-cliq/issues/443)). `toCliqDoctorBotInspection` now emits dedicated visibility remediation (change the bot's visibility to `organization` under Bots & Tools in Zoho Cliq and rerun `openclaw cliq doctor` to read it back) without re-consent text, emits the `Bots.READ` re-consent text only when a bot facet is `unknown` or `handlerConsistency.status === "skipped"` (and handlers are not simply unprovisioned), and keeps separate remediations independent so co-occurring warnings (such as uncovered reply/forward fields, unprovisioned handlers, or a forbidden subscriber list) are all surfaced. No new config field or OAuth scope.
 

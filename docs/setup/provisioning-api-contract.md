@@ -24,10 +24,30 @@ The request must include:
 
 - `scope` is required. `organization` is accepted; `org` returns `input_pattern_mismatch`.
 - `description` is required and must be non-empty; omitting it returns `param_missing`.
-- Do not send `unique_name`; Zoho derives it from `name` (`Laura` produced `unique_name: laura`).
+- Do not send `unique_name` or `type`; both are rejected as `extra_key_found` (Zoho derives `unique_name` from `name`, e.g. `Laura` produced `unique_name: laura`).
 - Bot creation requires `ZohoCliq.Bots.CREATE`.
 - A live EU create with `scope: "organization"` was accepted, but its read-back scope was `personal`. No REST update has been verified to correct that result. Change the visibility in **Bots & Tools** and read the bot back before treating it as organization-visible.
 - `POST /api/v2/bots` is not a valid create route and returns `request_method_invalid`.
+
+### Enable channel participation on a bot
+
+```text
+PATCH /api/v3/bots/<bot-id>
+```
+
+```json
+{
+  "channel_participation": [
+    "listen_message",
+    "send_message",
+    "auto_follow_thread"
+  ]
+}
+```
+
+- Requires the internal `b-...` bot ID and `ZohoCliq.Bots.UPDATE`.
+- Without these three values, adding the bot to a channel fails with `bot_permission_denied`.
+- `openclaw cliq provision --create-bot` (and `--handlers` when creating an absent bot) applies this `PATCH` automatically after `POST /api/v3/bots`.
 
 ### Read a bot
 

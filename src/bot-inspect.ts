@@ -259,6 +259,7 @@ export function describeCliqBotInspection(inspection: CliqBotInspection): string
     `bot existence: ${describeKnown(inspection.exists, (value) => (value ? "present" : "absent"))}`,
     `bot active state: ${describeKnown(inspection.active, String)}`,
     `bot visibility: ${describeKnown(inspection.visibility, String)}`,
+    `channel participation: ${describeKnown(inspection.channelParticipation, (value) => (value.length > 0 ? value.join(", ") : "none"))}`,
     `subscriber count: ${describeKnown(inspection.subscriberCount, String)}`,
     `subscriber list: ${
       inspection.subscribers.state === "known"
@@ -283,7 +284,10 @@ export function toCliqDoctorBotInspection(
       status: "fail",
       evidence,
       remediation: absent
-        ? ["Verify channels.cliq.botId and confirm the bot is visible to the OAuth client."]
+        ? [
+            "Verify channels.cliq.botId and confirm the bot is visible to the OAuth client.",
+            'If the bot does not exist yet, run `openclaw cliq provision --create-bot --handlers --yes` (or create it via `POST /api/v3/bots` with `name`, `description`, and `scope: "organization"` — do not send `type` — then set `channel_participation` via `PATCH /api/v3/bots/<b-id>`).',
+          ]
         : inactive
           ? ["Activate the configured bot in Zoho Cliq before testing first contact."]
           : [

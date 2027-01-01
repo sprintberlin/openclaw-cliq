@@ -4,7 +4,7 @@ No plugin tool or `message` action sets it. Call the Cliq REST API directly. Thi
 
 - Endpoint: `PATCH {apiBase}/api/v3/bots/{BOT_ID}` with the internal `b-...` id, **not** the unique name. `channels.cliq.botId` holds the unique name.
 - Scope: `ZohoCliq.Bots.UPDATE` (plus `ZohoCliq.Bots.READ` to resolve the id), user-context refresh-token grant (live-verified EU, 2026-12-31).
-- Body: `{"image": "data:image/jpeg;base64,<base64>"}`. The `data:` prefix is **required** here (the channel endpoint wants raw base64 in `image_data`). Max 3,000,000 characters.
+- Body: `{"image": "data:image/jpeg;base64,<base64>"}`. The `data:` prefix is **required** here (the channel endpoint wants raw base64 in `image_data`). Max 3,000,000 characters on the `image` value — larger payloads fail with `input_maxlength_reached` (a 1024 px PNG can exceed this cap; 512 px works).
 - Success: HTTP `200` with the bot object. `data.photo_id` is the new image id.
 
 ```bash
@@ -33,7 +33,7 @@ Alternative via the Zoho Cliq MCP: `ZohoCliq_update_bot` with `{"path_variables"
 
 ## Building the image
 
-- Square, 256x256 JPEG is enough. Cliq crops avatars to a circle and shows them tiny; keep everything inside the central ~70 %.
+- Square, 256x256 JPEG is enough (and stays well under the 3,000,000-character `image` cap; a 1024 px PNG can trigger `input_maxlength_reached`, while 512 px works). Cliq crops avatars to a circle and shows them tiny; keep everything inside the central ~70 %.
 - Check the result at 96 px before uploading. It must stay recognizable.
 - A flat logo on a background looks weak. A simple mascot shape (for example a robot head) with the product mark on it reads far better as a bot.
 - Do not rely on AI-generated text. Render text yourself (Pillow, bold sans-serif) or leave it out.

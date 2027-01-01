@@ -1621,6 +1621,12 @@ export interface NormalizedCliqTarget {
   isDm: boolean;
 }
 
+export const CLIQ_DEFAULT_CHANNEL_PARTICIPATION = [
+  "listen_message",
+  "send_message",
+  "auto_follow_thread",
+] as const;
+
 export interface CliqBotRecord {
   id?: string;
   unique_name?: string;
@@ -3749,6 +3755,12 @@ export class CliqClient {
     return { kind: "http", detail: `Zoho answered HTTP ${res.status}`, status: res.status };
   }
 
+  /**
+   * Create an organization-scoped bot via `POST /api/v3/bots`.
+   * Zoho derives `unique_name` from `name` and rejects both `unique_name` and
+   * `type` as `extra_key_found`. Set `channel_participation` afterward with
+   * `updateBotChannelParticipation`.
+   */
   async createBot(name: string): Promise<
     | { ok: true; bot: CliqBotRecord }
     | { ok: false; code: string; status?: number }
@@ -3767,6 +3779,19 @@ export class CliqClient {
         ? { ok: true as const, bot: bot as CliqBotRecord }
         : { ok: false as const, code: "invalid_response" };
     });
+  }
+
+  async updateBotChannelParticipation(
+    botId: string,
+    participation: readonly string[] = CLIQ_DEFAULT_CHANNEL_PARTICIPATION,
+  ): Promise<{ ok: boolean; code?: string; status?: number }> {
+    const result = await this.writeBotJson(
+      `/api/v3/bots/${encodeURIComponent(botId)}`,
+      "PATCH",
+      { channel_participation: [...participation] },
+      "ZohoCliq.Bots.UPDATE",
+    );
+    return result.ok ? { ok: true } : result;
   }
 
   async createBotHandler(

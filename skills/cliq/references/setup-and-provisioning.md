@@ -25,7 +25,7 @@ openclaw cliq oauth-exchange --check
 
 ### 3. Automated Configuration & Handler Provisioning
 
-Use non-interactive CLI commands to avoid shell-history credential exposure:
+Use non-interactive CLI commands to avoid shell-history credential exposure. On a fresh host, `--create-bot` creates an absent bot (`POST /api/v3/bots` with `name`, `description`, and `scope: "organization"` — do not send `type`) and sets `channel_participation` (`listen_message`, `send_message`, `auto_follow_thread`) via `PATCH /api/v3/bots/<b-id>`. `--handlers` also creates an absent bot before provisioning the Message, Mention, and Participation handlers.
 
 ```bash
 CLIQ_CLIENT_ID="1000.xxx" \
@@ -36,8 +36,24 @@ openclaw cliq provision \
   --bot-id "<bot-unique-name>" \
   --bot-name "<Bot Display Name>" \
   --public-webhook-url "https://<your-host>/cliq/webhook" \
+  --create-bot \
   --handlers \
   --yes
+```
+
+`--create-bot` also works without `--handlers` (and without `--public-webhook-url`) to create the bot and write the initial config. Without `--yes`, the command stays read-only and exits non-zero.
+
+**Manual first-time config write:** `openclaw config set channels.cliq.<key>` one key at a time fails on a fresh host because `clientId`, `clientSecret`, and `botId` are required together by schema validation. Write the full block in one shot instead, keeping `clientId` and `botId` as **plain strings** (only `clientSecret`, `webhookSecret`, and `refreshToken` accept SecretRefs; passing a SecretRef object for `clientId` fails with `must be string`):
+
+```bash
+openclaw config set channels.cliq '{
+  "clientId": "1000.xxx",
+  "clientSecret": { "source": "env", "provider": "default", "id": "CLIQ_CLIENT_SECRET" },
+  "botId": "<bot-unique-name>",
+  "botName": "<Bot Display Name>",
+  "webhookSecret": { "source": "env", "provider": "default", "id": "CLIQ_WEBHOOK_SECRET" },
+  "refreshToken": { "source": "env", "provider": "default", "id": "CLIQ_REFRESH_TOKEN" }
+}' --strict-json
 ```
 
 If manual Deluge script configuration in the Zoho Developer Console is required, generate the exact matching Deluge code:
