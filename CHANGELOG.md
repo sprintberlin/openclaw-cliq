@@ -17,6 +17,8 @@ publish workflow extracts the matching section as the release notes (see
 
 ### Fixed
 
+- Stop `openclaw cliq doctor` from emitting stale `session.dmScope=per-channel-peer` and `channels.cliq.replyContextRecovery.enabled=true` remediation hints when other config warnings fire and those settings are already active ([#339](https://github.com/sprintberlin/openclaw-cliq/issues/339)). `buildConfigStage` now includes each hint only when the corresponding warning is actually emitted. No new config field or OAuth scope.
+
 - Return exit code `1` from `openclaw cliq provision` when provisioning returns `plan.status: "blocked"` (such as a failed bot create or derived `unique_name` mismatch), and include `apply: { ok: false, applied: false, results: [] }` on those blocked results instead of exiting `0` ([#447](https://github.com/sprintberlin/openclaw-cliq/issues/447)).
 
 - Document first-time setup gotchas across `README.md`, `skills/cliq/references/setup-and-provisioning.md`, `skills/cliq/references/bot-avatar.md`, and `docs/setup/provisioning-api-contract.md` ([#447](https://github.com/sprintberlin/openclaw-cliq/issues/447)): per-key `openclaw config set channels.cliq.<key>` fails on a fresh host because `clientId`, `clientSecret`, and `botId` are required together (use `openclaw cliq provision` or one-shot `openclaw config set channels.cliq '<json>' --strict-json`); `clientId` and `botId` are plain strings, not SecretRefs (only `clientSecret`, `webhookSecret`, and `refreshToken` accept SecretRefs); `POST /api/v3/bots` rejects `type` as `extra_key_found`; and `PATCH /api/v3/bots/<b-id>` bot avatar payloads over 3,000,000 characters fail with `input_maxlength_reached` (1024 px PNG can exceed the cap; 512 px works). No new config field or OAuth scope.
