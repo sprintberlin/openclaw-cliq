@@ -4,7 +4,6 @@ import {
   loadCliqMediaAttachment,
 } from "./client.js";
 import {
-  CLIQ_ERROR_BODY_MAX_BYTES,
   DEFAULT_CLIQ_OUTBOUND_MEDIA_MAX_BYTES,
 } from "./media-limits.js";
 
@@ -270,7 +269,7 @@ describe("loadCliqMediaAttachment (HTTP byte limits)", () => {
     },
   );
 
-  it("caps oversized error-body reads at 8 KiB and cancels the stream", async () => {
+  it("reports the HTTP status without echoing the remote error body", async () => {
     const chunk = new Uint8Array(4 * 1024).fill(0x65); // "e"
     const tracked = makeTrackedStream(Array.from({ length: 10 }, () => chunk));
     const fetchImpl = vi.fn<typeof fetch>(async () => new Response(tracked.stream, {
@@ -291,16 +290,13 @@ describe("loadCliqMediaAttachment (HTTP byte limits)", () => {
       caught = err;
     }
     expect(caught).toBeInstanceOf(Error);
-    const message = (caught as Error).message;
-    expect(message).toContain("cliq: media fetch failed (500):");
-    expect(message).toContain("…(truncated)");
-    expect(message.length).toBeLessThanOrEqual(CLIQ_ERROR_BODY_MAX_BYTES + 100);
+    expect((caught as Error).message).toBe("cliq: media fetch failed (500)");
+    // The untrusted response body is discarded, not surfaced to the model.
     expect(tracked.isCanceled()).toBe(true);
-    expect(tracked.getPulls()).toBe(3);
   });
 
-  it("reads an error body equal to the cap without appending a truncation marker", async () => {
-    const body = "x".repeat(CLIQ_ERROR_BODY_MAX_BYTES);
+  it("does not expose an error body for smaller non-2xx responses", async () => {
+    const body = "internal debug details";
     const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, { status: 403 }));
     await expect(
       loadCliqMediaAttachment({
@@ -310,32 +306,11 @@ describe("loadCliqMediaAttachment (HTTP byte limits)", () => {
       }),
     ).rejects.toSatisfy((err: unknown) => (
       err instanceof Error &&
-      err.message === `cliq: media fetch failed (403): ${body}`
+      err.message === "cliq: media fetch failed (403)"
     ));
   });
 
-  it("does not emit a trailing replacement character when truncating a multi-byte UTF-8 error body", async () => {
-    const prefix = new TextEncoder().encode("a".repeat(CLIQ_ERROR_BODY_MAX_BYTES - 1));
-    const euro = new TextEncoder().encode("€"); // 3 bytes; splits across boundary
-    const trailing = new Uint8Array(16).fill(0x62);
-    const combined = new Uint8Array(prefix.length + euro.length + trailing.length);
-    combined.set(prefix, 0);
-    combined.set(euro, prefix.length);
-    combined.set(trailing, prefix.length + euro.length);
-    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(combined, { status: 502 }));
-    await expect(
-      loadCliqMediaAttachment({
-        mediaUrl: "https://example.com/media/err-utf8.bin",
-        maxBytes: 1024,
-        fetchImpl,
-      }),
-    ).rejects.toSatisfy((err: unknown) => (
-      err instanceof Error &&
-      err.message === `cliq: media fetch failed (502): ${"a".repeat(CLIQ_ERROR_BODY_MAX_BYTES - 1)}…(truncated)`
-    ));
-  });
-
-  it("still reports HTTP status when reading the error stream fails", async () => {
+  it("still reports the HTTP status when the response stream ends early", async () => {
     const tracked = makeTrackedStream([new Uint8Array([65])], { failAfter: 1 });
     const fetchImpl = vi.fn<typeof fetch>(async () => new Response(tracked.stream, { status: 503 }));
     await expect(
@@ -344,6 +319,61 @@ describe("loadCliqMediaAttachment (HTTP byte limits)", () => {
         maxBytes: 1024,
         fetchImpl,
       }),
-    ).rejects.toThrow("cliq: media fetch failed (503): ");
+    ).rejects.toThrow("cliq: media fetch failed (503)");
+  });
+
+  it("refuses loopback, private, and metadata URLs before any request", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    for (const mediaUrl of [
+      "http://127.0.0.1:18789/x",
+      "http://10.0.0.5/x",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::1]/x",
+      "http://localhost/x",
+    ]) {
+      await expect(
+        loadCliqMediaAttachment({ mediaUrl, fetchImpl }),
+      ).rejects.toThrow();
+      expect(String(mediaUrl)).not.toContain("undefined");
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("refuses a public URL that redirects to a private address", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(
+      async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "http://169.254.169.254/latest/meta-data/" },
+        }),
+    );
+    await expect(
+      loadCliqMediaAttachment({
+        mediaUrl: "https://example.com/media/redirect.bin",
+        fetchImpl,
+      }),
+    ).rejects.toThrow();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("follows a public redirect and loads the bytes", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(null, { status: 301, headers: { location: "https://cdn.example.com/a.png" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        }),
+      );
+    const result = await loadCliqMediaAttachment({
+      mediaUrl: "https://example.com/a.png",
+      maxBytes: 10,
+      fetchImpl,
+    });
+    expect(Array.from(result.bytes)).toEqual([1, 2, 3]);
+    expect(result.mimeType).toBe("image/png");
   });
 });

@@ -16,6 +16,7 @@ import {
 import type { CliqButton } from "./presentation.js";
 import type { ChannelReadAssertion } from "./sdk-compat.js";
 import type { CliqTrustedOrganizationConfig } from "./trusted-org.js";
+import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
 import { cliqCardToV3MessageCard, type V3CardSectionInput, type V3CardSlideInput } from "./v3-card.js";
 import { resolveCliqSecretString } from "./secret-resolve.js";
 import {
@@ -1520,21 +1521,32 @@ export async function loadCliqMediaAttachment(
   const url = opts.mediaUrl;
   const isHttp = /^https?:\/\//i.test(url);
   if (isHttp) {
-    const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
-    const res = await fetchImpl(url);
-    if (!res.ok) {
-      const { text, truncated } = await readResponseTextPrefixWithLimit(
-        res,
-        CLIQ_ERROR_BODY_MAX_BYTES,
-      );
-      const body = truncated ? `${text}…(truncated)` : text;
-      throw new Error(`cliq: media fetch failed (${res.status}): ${body}`);
+    // The media URL is chosen by the agent, so it is untrusted. The SDK guard
+    // resolves DNS once and pins the connection to the validated address
+    // (no rebinding), blocks loopback/private/link-local targets, and
+    // re-validates every redirect hop.
+    const guarded = await fetchWithSsrFGuard({
+      url,
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+      maxRedirects: 3,
+      timeoutMs: 30_000,
+      auditContext: "cliq-outbound-media",
+    });
+    try {
+      const res = guarded.response;
+      if (!res.ok) {
+        // Do not echo arbitrary remote response bodies into model-visible errors.
+        void res.body?.cancel().catch(() => undefined);
+        throw new Error(`cliq: media fetch failed (${res.status})`);
+      }
+      const buf = await readResponseBytesWithLimit(res, maxBytes, { direction: "outbound" });
+      const ct = res.headers.get("content-type") ?? undefined;
+      const fileName = inferFileNameFromUrl(url);
+      const mimeType = ct && ct !== "application/octet-stream" ? ct : (inferMimeFromExt(fileName) ?? ct);
+      return { bytes: buf, fileName, mimeType };
+    } finally {
+      await guarded.release();
     }
-    const buf = await readResponseBytesWithLimit(res, maxBytes, { direction: "outbound" });
-    const ct = res.headers.get("content-type") ?? undefined;
-    const fileName = inferFileNameFromUrl(url);
-    const mimeType = ct && ct !== "application/octet-stream" ? ct : (inferMimeFromExt(fileName) ?? ct);
-    return { bytes: buf, fileName, mimeType };
   }
   const readFile = opts.mediaReadFile ?? opts.mediaAccess?.readFile;
   if (!readFile) {

@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { cliqPlugin } from "./channel.js";
 import {
   chunkMessage,
@@ -538,7 +538,7 @@ describe("cliq plugin", () => {
     const seen: { url: string; method: string; body: unknown; headers: Record<string, string> }[] = [];
     const mediaBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
     const original = globalThis.fetch;
-    globalThis.fetch = (async (url: URL | string, init?: RequestInit) => {
+    globalThis.fetch = vi.fn(async (url: URL | string, init?: RequestInit) => {
       const urlStr = typeof url === "string" ? url : url.toString();
       if (urlStr.includes("/oauth/v2/token")) {
         return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
@@ -558,7 +558,7 @@ describe("cliq plugin", () => {
         return new Response(JSON.stringify({ id: "msg-media-1" }), { status: 200 });
       }
       return new Response("", { status: 404 });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     try {
       const result = await cliqPlugin.outbound!.sendMedia!({
         cfg,
@@ -603,7 +603,7 @@ describe("cliq plugin", () => {
     const seen: { url: string; body: unknown }[] = [];
     const mediaBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
     const original = globalThis.fetch;
-    globalThis.fetch = (async (url: URL | string, init?: RequestInit) => {
+    globalThis.fetch = vi.fn(async (url: URL | string, init?: RequestInit) => {
       const urlStr = typeof url === "string" ? url : url.toString();
       if (urlStr.includes("/oauth/v2/token")) {
         return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
@@ -616,7 +616,7 @@ describe("cliq plugin", () => {
         return new Response(JSON.stringify({ id: "msg-media-chan" }), { status: 200 });
       }
       return new Response("", { status: 404 });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     try {
       const result = await cliqPlugin.outbound!.sendMedia!({
         cfg,
@@ -714,7 +714,7 @@ describe("cliq plugin", () => {
       },
     });
     const original = globalThis.fetch;
-    globalThis.fetch = (async (url: URL | string) => {
+    globalThis.fetch = vi.fn(async (url: URL | string) => {
       const urlStr = typeof url === "string" ? url : url.toString();
       if (urlStr.includes("/media/huge.png")) {
         return new Response(body, {
@@ -727,7 +727,7 @@ describe("cliq plugin", () => {
       }
       uploaded = true;
       return new Response("", { status: 500 });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     try {
       await expect(
         cliqPlugin.outbound!.sendMedia!({

@@ -11,6 +11,13 @@ publish workflow extracts the matching section as the release notes (see
 
 ## [Unreleased]
 
+## [0.8.2] - 2027-01-01
+
+### Fixed
+
+- Fetch agent-supplied outbound media URLs through the OpenClaw SSRF guard (`fetchWithSsrFGuard`). Loopback, private, link-local, and metadata addresses are refused, DNS is resolved once and the connection is pinned to the validated address, and every redirect hop is re-validated (at most 3 redirects, 30 s timeout). Non-2xx media responses now report only the HTTP status instead of echoing the remote body into the agent-visible error. No new config field or OAuth scope.
+
+
 ## [0.8.1] - 2027-01-01
 
 ### Fixed
