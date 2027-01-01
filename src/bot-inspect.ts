@@ -301,33 +301,40 @@ export function toCliqDoctorBotInspection(
   ].some((value) => value.state === "unknown");
   const narrowerScope =
     inspection.visibility.state === "known" && inspection.visibility.value !== "organization";
+  const handlerSkipped = inspection.handlerConsistency.status === "skipped";
+  const handlerNotProvisioned =
+    inspection.handlerConsistency.readProblem === "handler_not_provisioned";
   const shapeGap = inspection.handlerContentShapes.status === "unknown" ||
     inspection.handlerContentShapes.status === "uncovered";
-  if (
-    unknownFacet ||
-    narrowerScope ||
-    inspection.handlerConsistency.status === "skipped" ||
-    shapeGap
-  ) {
-    const readOrFacetProblem = unknownFacet ||
-      narrowerScope ||
-      inspection.handlerConsistency.status === "skipped" ||
-      inspection.handlerContentShapes.status === "unknown";
-    const handlerRemediation = inspection.handlerConsistency.readProblem === "handler_not_provisioned"
-      ? [
-          "Provision the Message and Mention handlers with the provisioning stage in `openclaw setup`, or paste the manual §5 Deluge handlers / use the direct REST contract in docs/setup/provisioning-api-contract.md. This new-bot state is not a ZohoCliq.Bots.READ consent failure.",
-        ]
-      : readOrFacetProblem
-        ? [
-            "Grant and re-consent ZohoCliq.Bots.READ; subscriber details additionally require the bot creator or an organization administrator.",
-          ]
-        : [
-            "Reply/quote and forwarded-message fields are not declared and history recovery is not enabled. Set channels.cliq.replyContextRecovery.enabled=true (needs a user-context refreshToken with ZohoCliq.Messages.READ) for best-effort recovery, or declare the fields in the Deluge handlers.",
-          ];
+  if (unknownFacet || narrowerScope || handlerSkipped || shapeGap) {
+    const remediation: string[] = [];
+    if (handlerNotProvisioned) {
+      remediation.push(
+        "Provision the Message and Mention handlers with the provisioning stage in `openclaw setup`, or paste the manual §5 Deluge handlers / use the direct REST contract in docs/setup/provisioning-api-contract.md. This new-bot state is not a ZohoCliq.Bots.READ consent failure.",
+      );
+    } else if (unknownFacet || handlerSkipped) {
+      remediation.push(
+        "Grant and re-consent ZohoCliq.Bots.READ; subscriber details additionally require the bot creator or an organization administrator.",
+      );
+    }
+    if (narrowerScope && inspection.visibility.state === "known") {
+      remediation.push(
+        `Bot visibility is "${inspection.visibility.value}", not "organization". Open the bot in Zoho Cliq under Bots & Tools, change its visibility to organization, and rerun \`openclaw cliq doctor\` to read it back.`,
+      );
+    }
+    if (
+      inspection.handlerContentShapes.status === "uncovered" &&
+      !handlerNotProvisioned &&
+      !(unknownFacet || handlerSkipped)
+    ) {
+      remediation.push(
+        "Reply/quote and forwarded-message fields are not declared and history recovery is not enabled. Set channels.cliq.replyContextRecovery.enabled=true (needs a user-context refreshToken with ZohoCliq.Messages.READ) for best-effort recovery, or declare the fields in the Deluge handlers.",
+      );
+    }
     return {
       status: "warn",
       evidence,
-      remediation: handlerRemediation,
+      remediation,
     };
   }
   return { status: "pass", evidence };
